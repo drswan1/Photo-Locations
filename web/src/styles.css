@@ -1,0 +1,834 @@
+/* Photo Locations: all classes are prefixed with pl- to stay out of OpenCloud's way. */
+.pl-app {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  color: var(--oc-role-on-surface);
+  font-size: 0.875rem;
+}
+.pl-app h1,
+.pl-app h2,
+.pl-app h3 {
+  margin: 0;
+  font-weight: 600;
+}
+.pl-app h1 {
+  font-size: 1.1rem;
+}
+.pl-app h2 {
+  font-size: 1rem;
+}
+.pl-app h3 {
+  font-size: 0.875rem;
+  margin-bottom: 0.4rem;
+}
+.pl-app button {
+  font: inherit;
+  color: inherit;
+}
+.pl-muted {
+  color: var(--oc-role-on-surface-variant);
+}
+.pl-error {
+  color: var(--oc-role-error);
+}
+.pl-small {
+  font-size: 0.78rem;
+}
+.pl-block {
+  display: block;
+}
+.pl-pad {
+  padding: 0.75rem;
+}
+.pl-gap {
+  margin-left: 0.35em;
+}
+.pl-link {
+  background: none;
+  border: 0;
+  padding: 0 0.25rem;
+  color: var(--oc-role-secondary) !important;
+  cursor: pointer;
+  text-decoration: underline;
+  font-size: inherit;
+}
+
+/* toolbar */
+.pl-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.6rem 0.9rem;
+  border-bottom: 1px solid var(--oc-role-outline-variant);
+  flex-wrap: wrap;
+}
+.pl-title {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  margin-right: 0.5rem;
+  /* light-dark() follows OpenCloud's theme, which sets color-scheme on <html> */
+  color: light-dark(#2e7d32, #81c784);
+}
+.pl-title h1 {
+  color: var(--oc-role-on-surface);
+}
+.pl-toolbar-folders {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.pl-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.3rem;
+  align-items: center;
+}
+.pl-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  border: 1px solid var(--oc-role-outline-variant);
+  background: var(--oc-role-surface);
+  border-radius: 1rem;
+  padding: 0.1rem 0.6rem;
+  font-size: 0.78rem;
+  max-width: 22rem;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+.pl-chip button {
+  border: 0;
+  background: none;
+  cursor: pointer;
+  padding: 0 0 0 0.2rem;
+  font-size: 1rem;
+  line-height: 1;
+}
+.pl-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem 1.2rem;
+  padding: 0.5rem 0.9rem;
+  border-bottom: 1px solid var(--oc-role-outline-variant);
+  background: var(--oc-role-surface-container-low, var(--oc-role-surface));
+}
+.pl-options label {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+}
+.pl-options .pl-skip input {
+  width: 18rem;
+}
+.pl-app input[type='text'],
+.pl-app input[type='search'] {
+  border: 1px solid var(--oc-role-outline);
+  border-radius: 0.4rem;
+  padding: 0.35rem 0.5rem;
+  background: var(--oc-role-surface);
+  color: var(--oc-role-on-surface);
+  font: inherit;
+  min-width: 0;
+}
+.pl-banner {
+  padding: 0.5rem 0.9rem;
+}
+.pl-banner-error {
+  background: color-mix(in srgb, var(--oc-role-error) 12%, transparent);
+}
+.pl-scanbar {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.35rem 0.9rem;
+  font-size: 0.8rem;
+  border-bottom: 1px solid var(--oc-role-outline-variant);
+  background: var(--oc-role-surface-container-high, var(--oc-role-surface));
+}
+.pl-scanbar-done {
+  background: transparent;
+  color: var(--oc-role-on-surface-variant);
+}
+
+/* three panes */
+.pl-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(13rem, 17rem) minmax(0, 1fr) minmax(19rem, 24rem);
+}
+.pl-sidebar {
+  border-right: 1px solid var(--oc-role-outline-variant);
+  overflow-y: auto;
+  min-height: 0;
+}
+.pl-grid-wrap {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+}
+.pl-panel {
+  border-left: 1px solid var(--oc-role-outline-variant);
+  overflow-y: auto;
+  min-height: 0;
+  padding: 0.75rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+}
+@media (max-width: 900px) {
+  .pl-body {
+    display: block;
+    overflow-y: auto;
+  }
+  .pl-sidebar {
+    max-height: 14rem;
+    border-right: 0;
+    border-bottom: 1px solid var(--oc-role-outline-variant);
+  }
+  .pl-grid-scroll {
+    max-height: 60vh;
+  }
+  .pl-panel {
+    border-left: 0;
+    border-top: 1px solid var(--oc-role-outline-variant);
+  }
+}
+
+/* groups */
+.pl-groups {
+  padding: 0.4rem 0;
+}
+.pl-group-row {
+  display: flex;
+  align-items: center;
+  margin: 0 0.4rem;
+  border-radius: 0.45rem;
+}
+.pl-group-row:hover {
+  background: var(--oc-role-surface-container-high, rgba(0, 0, 0, 0.05));
+}
+.pl-group-row.pl-active {
+  background: var(--oc-role-secondary-container);
+  color: var(--oc-role-on-secondary-container, inherit);
+}
+.pl-twisty {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 1.6rem;
+  flex: 0 0 1.6rem;
+  border: 0;
+  background: none;
+  cursor: pointer;
+  padding: 0;
+}
+.pl-group-main {
+  flex: 1 1 auto;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.5rem;
+  border: 0;
+  background: none;
+  cursor: pointer;
+  text-align: left;
+  padding: 0.35rem 0.5rem 0.35rem 0;
+  min-width: 0;
+}
+.pl-hour-row .pl-group-main {
+  padding-left: 1.9rem;
+  font-size: 0.82rem;
+}
+.pl-day-row .pl-group-label {
+  font-weight: 600;
+}
+.pl-group-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pl-group-meta {
+  display: inline-flex;
+  gap: 0.45rem;
+  font-size: 0.75rem;
+  color: var(--oc-role-on-surface-variant);
+  flex: 0 0 auto;
+}
+.pl-located {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.1rem;
+}
+.pl-located.pl-none {
+  color: var(--oc-role-error);
+}
+/* OpenCloud's themes have no success/warning roles: own colours for light and dark themes */
+.pl-located.pl-some {
+  color: light-dark(#b26a00, #ffb74d);
+}
+.pl-located.pl-all {
+  color: light-dark(#2e7d32, #81c784);
+}
+
+/* grid */
+.pl-grid-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-end;
+  gap: 0.75rem;
+  padding: 0.7rem 0.9rem 0.5rem;
+  flex-wrap: wrap;
+}
+.pl-grid-header p {
+  margin: 0.15rem 0 0;
+  font-size: 0.8rem;
+}
+.pl-grid-tools {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  flex-wrap: wrap;
+}
+.pl-grid-scroll {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  padding: 0 0.9rem 0.9rem;
+  min-height: 0;
+}
+.pl-grid-section {
+  display: flex;
+  align-items: baseline;
+  gap: 0.5rem;
+  margin: 0.8rem 0 0.4rem;
+  font-weight: 600;
+  font-size: 0.82rem;
+}
+.pl-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(8.5rem, 1fr));
+  gap: 0.55rem;
+}
+.pl-tile {
+  border-radius: 0.5rem;
+  padding: 0.3rem;
+  cursor: pointer;
+  border: 2px solid transparent;
+  user-select: none;
+  outline: none;
+}
+.pl-tile:hover {
+  background: var(--oc-role-surface-container-high, rgba(0, 0, 0, 0.05));
+}
+.pl-tile:focus-visible {
+  border-color: var(--oc-role-outline);
+}
+.pl-tile.pl-selected {
+  border-color: var(--oc-role-secondary);
+  background: color-mix(in srgb, var(--oc-role-secondary) 8%, transparent);
+}
+.pl-tile.pl-readonly {
+  cursor: default;
+  opacity: 0.7;
+}
+.pl-thumb {
+  position: relative;
+  aspect-ratio: 1 / 1;
+  border-radius: 0.35rem;
+  overflow: hidden;
+  background: var(--oc-role-surface-container-highest, #ddd);
+}
+.pl-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+.pl-thumb-placeholder {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0.25rem;
+  font-size: 0.7rem;
+  color: var(--oc-role-on-surface-variant);
+}
+.pl-tick {
+  position: absolute;
+  top: 0.3rem;
+  left: 0.3rem;
+  width: 1.3rem;
+  height: 1.3rem;
+  border-radius: 50%;
+  border: 2px solid #fff;
+  background: rgba(0, 0, 0, 0.25);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: transparent;
+}
+.pl-selected .pl-tick {
+  background: var(--oc-role-secondary);
+  color: var(--oc-role-on-secondary, #fff);
+}
+.pl-tick .oc-icon svg,
+.pl-badge .oc-icon svg,
+.pl-state .oc-icon svg {
+  fill: currentColor;
+}
+.pl-badge {
+  position: absolute;
+  bottom: 0.3rem;
+  width: 1.3rem;
+  height: 1.3rem;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #fff;
+}
+.pl-badge-loc {
+  right: 0.3rem;
+  background: #1a73e8;
+}
+.pl-badge-lock {
+  left: 0.3rem;
+  background: rgba(0, 0, 0, 0.55);
+}
+.pl-state {
+  position: absolute;
+  top: 0.3rem;
+  right: 0.3rem;
+  border-radius: 50%;
+  width: 1.5rem;
+  height: 1.5rem;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #fff;
+}
+.pl-state-busy {
+  background: rgba(0, 0, 0, 0.55);
+}
+.pl-state-ok {
+  background: #2e7d32;
+}
+.pl-state-error {
+  background: var(--oc-role-error);
+}
+.pl-tile-name {
+  font-size: 0.75rem;
+  margin-top: 0.25rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pl-tile-time {
+  font-size: 0.7rem;
+  color: var(--oc-role-on-surface-variant);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.pl-tile-time .pl-link {
+  font-size: 0.7rem;
+}
+.pl-empty {
+  margin: auto;
+  max-width: 34rem;
+  padding: 2rem;
+  text-align: left;
+  color: var(--oc-role-on-surface-variant);
+}
+.pl-empty h2 {
+  color: var(--oc-role-on-surface);
+  margin: 0.5rem 0;
+}
+.pl-empty ol {
+  padding-left: 1.2rem;
+  line-height: 1.5;
+}
+
+/* location panel */
+.pl-search {
+  position: relative;
+}
+.pl-osm-search {
+  display: flex;
+  gap: 0.4rem;
+}
+.pl-osm-search input {
+  flex: 1 1 auto;
+}
+/* Google's search box renders in the system's color scheme ("light dark") unless told otherwise.
+   Make it follow OpenCloud's theme instead: OpenCloud sets color-scheme on <html> (inherited),
+   and the text and background come from the theme's colours. Its suggestion list follows the
+   color scheme by itself. */
+.pl-google-search gmp-place-autocomplete {
+  width: 100%;
+  color-scheme: inherit;
+  color: var(--oc-role-on-surface);
+  border: 1px solid var(--oc-role-outline);
+  border-radius: 0.5rem;
+  background-color: var(--oc-role-surface);
+}
+.pl-results {
+  list-style: none;
+  margin: 0.3rem 0 0;
+  padding: 0;
+  border: 1px solid var(--oc-role-outline-variant);
+  border-radius: 0.4rem;
+  background: var(--oc-role-surface);
+  max-height: 14rem;
+  overflow-y: auto;
+}
+.pl-results button {
+  width: 100%;
+  text-align: left;
+  border: 0;
+  background: none;
+  padding: 0.4rem 0.55rem;
+  cursor: pointer;
+  font-size: 0.8rem;
+}
+.pl-results li + li {
+  border-top: 1px solid var(--oc-role-outline-variant);
+}
+.pl-results button:hover {
+  background: var(--oc-role-surface-container-high, rgba(0, 0, 0, 0.05));
+}
+.pl-map-wrap {
+  position: relative;
+}
+.pl-map {
+  height: 19rem;
+  border-radius: 0.5rem;
+  overflow: hidden;
+  border: 1px solid var(--oc-role-outline-variant);
+  background: #e5e3df;
+  z-index: 0;
+}
+.pl-map-canvas {
+  width: 100%;
+  height: 100%;
+}
+.pl-map-error {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  padding: 1rem;
+  background: var(--oc-role-surface);
+  color: var(--oc-role-error);
+  border-radius: 0.5rem;
+}
+.pl-panel > .pl-small {
+  margin: -0.35rem 0 0;
+}
+.pl-card {
+  border: 1px solid var(--oc-role-outline-variant);
+  border-radius: 0.5rem;
+  padding: 0.6rem 0.7rem;
+  background: var(--oc-role-surface);
+}
+.pl-card p {
+  margin: 0.3rem 0 0;
+}
+.pl-picked-title {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+.pl-pin-dot {
+  width: 0.7rem;
+  height: 0.7rem;
+  border-radius: 50%;
+  background: #d93025;
+  flex: 0 0 auto;
+}
+.pl-suggestion {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.35rem 0;
+}
+.pl-suggestion + .pl-suggestion {
+  border-top: 1px solid var(--oc-role-outline-variant);
+}
+.pl-suggestion-actions {
+  display: flex;
+  gap: 0.3rem;
+  flex: 0 0 auto;
+}
+.pl-suggestion-text {
+  border: 0;
+  background: none;
+  text-align: left;
+  padding: 0;
+  cursor: pointer;
+  min-width: 0;
+  font-size: 0.82rem;
+}
+.pl-check-row {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  margin-bottom: 0.5rem;
+}
+.pl-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+}
+.pl-buttons .oc-icon {
+  margin-right: 0.2rem;
+}
+/* the hint that opens above the write buttons with the first change */
+.pl-write-row {
+  position: relative;
+}
+.pl-hint {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: calc(100% + 0.6rem);
+  z-index: 1100; /* above Leaflet's and Google's map layers */
+  padding: 0.7rem 0.8rem;
+  border: 1px solid var(--oc-role-outline-variant);
+  border-radius: 0.5rem;
+  background: var(--oc-role-surface-container, var(--oc-role-surface, #fff));
+  color: var(--oc-role-on-surface, inherit);
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.28);
+  font-size: 0.85rem;
+  animation: pl-hint-in 0.14s ease-out;
+}
+.pl-card .pl-hint p {
+  margin: 0 0 0.4rem;
+}
+.pl-hint-title {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  font-weight: 600;
+}
+.pl-hint .pl-buttons {
+  margin-top: 0.55rem;
+}
+@keyframes pl-hint-in {
+  from {
+    opacity: 0;
+    transform: translateY(0.3rem);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .pl-hint {
+    animation: none;
+  }
+}
+.pl-progress {
+  margin-top: 0.6rem;
+}
+.pl-progress-bar {
+  display: block;
+  height: 0.35rem;
+  border-radius: 0.2rem;
+  background: var(--oc-role-surface-container-highest, #ddd);
+  overflow: hidden;
+}
+.pl-progress-bar > span {
+  display: block;
+  height: 100%;
+  background: var(--oc-role-secondary);
+  transition: width 0.2s;
+}
+.pl-progress-bar.pl-inline {
+  display: inline-block;
+  width: 8rem;
+  vertical-align: middle;
+}
+.pl-failures {
+  margin: 0.3rem 0 0;
+  padding-left: 1rem;
+  color: var(--oc-role-error);
+}
+
+/* folder picker */
+.pl-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.4);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 1000;
+}
+.pl-modal {
+  background: var(--oc-role-surface);
+  color: var(--oc-role-on-surface);
+  border-radius: 0.75rem;
+  width: min(52rem, 94vw);
+  height: min(36rem, 88vh);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  box-shadow: 0 10px 40px rgba(0, 0, 0, 0.3);
+}
+.pl-modal-header,
+.pl-modal-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.75rem 1rem;
+}
+.pl-modal-header {
+  border-bottom: 1px solid var(--oc-role-outline-variant);
+}
+.pl-modal-footer {
+  border-top: 1px solid var(--oc-role-outline-variant);
+}
+.pl-modal-footer .pl-chips {
+  flex: 1 1 auto;
+  max-height: 4.2rem;
+  overflow-y: auto;
+}
+.pl-picker {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: 14rem minmax(0, 1fr);
+}
+.pl-picker-spaces {
+  border-right: 1px solid var(--oc-role-outline-variant);
+  overflow-y: auto;
+  padding: 0.4rem;
+}
+.pl-picker-space {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  width: 100%;
+  border: 0;
+  background: none;
+  text-align: left;
+  padding: 0.4rem 0.5rem;
+  border-radius: 0.4rem;
+  cursor: pointer;
+}
+.pl-picker-space:hover {
+  background: var(--oc-role-surface-container-high, rgba(0, 0, 0, 0.05));
+}
+.pl-picker-space.pl-active {
+  background: var(--oc-role-secondary-container);
+}
+.pl-picker-folders {
+  overflow-y: auto;
+  padding: 0.5rem 0.75rem;
+}
+.pl-breadcrumb {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.2rem;
+  align-items: center;
+  margin-bottom: 0.4rem;
+  font-size: 0.82rem;
+}
+.pl-breadcrumb button {
+  border: 0;
+  background: none;
+  cursor: pointer;
+  padding: 0.1rem 0.2rem;
+  color: var(--oc-role-secondary);
+  text-decoration: underline;
+}
+.pl-folder-row {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.15rem 0.2rem;
+  border-radius: 0.35rem;
+}
+.pl-folder-row:hover {
+  background: var(--oc-role-surface-container-high, rgba(0, 0, 0, 0.05));
+}
+.pl-folder-current {
+  font-weight: 600;
+  padding: 0.35rem 0.2rem;
+  border-bottom: 1px solid var(--oc-role-outline-variant);
+  margin-bottom: 0.25rem;
+  border-radius: 0;
+}
+.pl-folder-name {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  flex: 1 1 auto;
+  border: 0;
+  background: none;
+  cursor: pointer;
+  text-align: left;
+  padding: 0.25rem 0;
+  min-width: 0;
+}
+.pl-folder-name span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* leaflet pins */
+.pl-pin {
+  background: none;
+  border: 0;
+}
+
+/* place found by a Google search (GoogleProvider.showFound): a ring centered on the place. The
+   marker anchors its content at the bottom center, so move the ring down by half its height. */
+.pl-found-ring {
+  width: 22px;
+  height: 22px;
+  box-sizing: border-box;
+  border: 3px solid #5f6368;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.45);
+  box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.85);
+  transform: translateY(50%);
+}
+
+/* Google Maps / OpenStreetMap switch above the map. OcSwitch shows its label left of the switch;
+   that label stays for screen readers, and the two map names around the switch are visible. */
+.pl-map-switch {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  margin-bottom: 0.5rem;
+  font-size: 0.875rem;
+}
+.pl-map-switch > span {
+  cursor: pointer;
+  user-select: none;
+}
+.pl-map-switch-on {
+  font-weight: 600;
+}
+.pl-map-switch .oc-switch > span:first-child {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}

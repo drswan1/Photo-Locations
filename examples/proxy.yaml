@@ -1,0 +1,14 @@
+# OpenCloud proxy route for the Photo Locations backend. OpenCloud loads /etc/opencloud/proxy.yaml
+# at startup. If you already have one (e.g. with CalDAV routes), add the route to its
+# `routes` list instead of replacing the file.
+#
+# OpenCloud checks the sign-in for every request to /photo-locations-api/ (the route is not
+# `unprotected`) and passes the user's token (Authorization header) on unchanged. The backend
+# asks OpenCloud whose token it is, and reads and writes files only through OpenCloud's WebDAV
+# API with that token, so it can do exactly what the signed-in user can.
+additional_policies:
+  - name: default
+    routes:
+      - endpoint: /photo-locations-api/
+        backend: http://photo-locations-api:8080
+        skip_x_access_token: true

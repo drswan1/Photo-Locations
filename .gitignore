@@ -1,0 +1,13 @@
+# local deploy settings and state (paths of your server)
+deploy.env
+.deployed-entry
+# build output and dependencies
+web/node_modules/
+web/dist/
+web/.__mf__temp/
+*.log
+# Python
+__pycache__/
+*.pyc
+# secrets never belong here
+.env

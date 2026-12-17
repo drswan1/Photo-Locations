@@ -1,0 +1,41 @@
+# Extra Content-Security-Policy sources for Photo Locations. OpenCloud merges this file into its
+# default policy (PROXY_CSP_CONFIG_FILE_LOCATION=/etc/opencloud/csp.yaml); it is read at startup.
+# If you already use a CSP file, add these entries to it.
+#
+# - Google Maps JavaScript API with Place Autocomplete and the Geocoder, as in Google's
+#   "allowlist CSP" (developers.google.com/maps/documentation/javascript/content-security-policy),
+#   without its 'unsafe-eval': the app works without it, and it would weaken the policy for all of
+#   OpenCloud. Add it only if the browser console shows CSP errors from Google Maps.
+# - OpenStreetMap: map tiles and Nominatim address search, used without a Google key and for
+#   addresses of map points when the key can't use Google's Geocoding API.
+# Leave out the Google entries if you only want OpenStreetMap.
+# No dollar signs in this file: OpenCloud replaces environment variables in it.
+directives:
+  script-src:
+    - "blob:"
+    - "https://*.googleapis.com"
+    - "https://*.gstatic.com"
+    - "*.google.com"
+    - "https://*.ggpht.com"
+    - "*.googleusercontent.com"
+  img-src:
+    - "https://*.googleapis.com"
+    - "https://*.gstatic.com"
+    - "*.google.com"
+    - "*.googleusercontent.com"
+    - "https://tile.openstreetmap.org"
+  connect-src:
+    - "https://*.googleapis.com"
+    - "*.google.com"
+    - "https://*.gstatic.com"
+    - "data:"
+    - "https://nominatim.openstreetmap.org"
+  frame-src:
+    - "*.google.com"
+  font-src:
+    - "https://fonts.gstatic.com"
+  style-src:
+    - "https://fonts.googleapis.com"
+  worker-src:
+    - "'self'"
+    - "blob:"

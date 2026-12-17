@@ -1,0 +1,36 @@
+# Photo Locations for your own Docker Compose setup of OpenCloud (for opencloud-compose, use
+# opencloud-compose.yml). Copy the services into your docker-compose.yml, or add this file:
+#   COMPOSE_FILE=docker-compose.yml:photo-locations/examples/compose.yml   (in .env)
+# Paths assume this repository is cloned as ./photo-locations next to your docker-compose.yml.
+services:
+  opencloud:
+    environment:
+      # Allows the map in the Content-Security-Policy (examples/csp.yaml). If you already use a
+      # CSP file, add the sources of examples/csp.yaml to it and leave this line out.
+      PROXY_CSP_CONFIG_FILE_LOCATION: /etc/opencloud/csp.yaml
+    volumes:
+      # the built web app (./build.sh). OpenCloud lists web apps only at startup.
+      - ./photo-locations/web/dist:/var/lib/opencloud/web/assets/apps/photo-locations:ro
+      # csp.yaml and proxy.yaml belong in OpenCloud's config directory, /etc/opencloud. If that
+      # isn't a directory on the host you can edit, mount them:
+      # - ./photo-locations/examples/csp.yaml:/etc/opencloud/csp.yaml:ro
+      # - ./photo-locations/examples/proxy.yaml:/etc/opencloud/proxy.yaml:ro
+
+  photo-locations-api:
+    build: ./photo-locations/api
+    image: photo-locations-api:local
+    # No published port: only OpenCloud's proxy may talk to it (route in examples/proxy.yaml).
+    # It must share a network with OpenCloud; add `networks:` if OpenCloud isn't on the default one.
+    environment:
+      OC_INTERNAL_URL: http://opencloud:9200 # OpenCloud's proxy as seen from this container
+      # OC_INTERNAL_URL: https://opencloud:9200   # if OpenCloud runs with PROXY_TLS=true ...
+      # OC_INTERNAL_TLS_VERIFY: "false"            # ... and its self-signed certificate
+      GOOGLE_MAPS_API_KEY: ${GOOGLE_MAPS_API_KEY:-} # optional, from .env; empty = OpenStreetMap
+      GOOGLE_MAPS_MAP_ID: ${GOOGLE_MAPS_MAP_ID:-}
+      TZ: ${TZ:-UTC} # time zone of the log
+    volumes:
+      - photo-locations-data:/data # cache of capture times and locations, RAW previews
+    restart: unless-stopped
+
+volumes:
+  photo-locations-data:

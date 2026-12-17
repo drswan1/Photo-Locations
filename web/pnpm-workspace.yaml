@@ -1,0 +1,10 @@
+# Build-time tools only (none of these end up in the app): versions with the known security
+# vulnerabilities fixed, until OpenCloud's SDK and vue3-gettext depend on them directly.
+#   axios, ws, adm-zip: @opencloud-eu/extension-sdk > @module-federation/vite > dts-plugin
+#   glob, minimatch: vue3-gettext's CLI and @opencloud-eu/web-client > webdav (types only)
+overrides:
+  "axios@<1.20.0": "^1.22.0"
+  "ws@<8.23.0": "^8.23.0"
+  "adm-zip@<0.6.1": "^0.6.1"
+  "glob@<14.0.6": "^14.0.6"
+  "minimatch@<11.0.8": "^11.0.8"

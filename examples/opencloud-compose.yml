@@ -1,0 +1,33 @@
+# Photo Locations for opencloud-compose (https://github.com/opencloud-eu/opencloud-compose).
+# Clone this repository as ./photo-locations in your opencloud-compose directory, then add this
+# file to COMPOSE_FILE in .env, for example:
+#   COMPOSE_FILE=docker-compose.yml:yjs/yjs.yml:traefik/opencloud.yml:photo-locations/examples/opencloud-compose.yml
+# Also add the route of examples/proxy.yaml to config/opencloud/proxy.yaml and the sources of
+# examples/csp.yaml to config/opencloud/csp.yaml (see README.md).
+services:
+  opencloud:
+    volumes:
+      # the proxy route (yjs.yml and radicale.yml mount the same file; compose merges the mounts)
+      - ./config/opencloud/proxy.yaml:/etc/opencloud/proxy.yaml
+      # the built web app (./photo-locations/build.sh). OpenCloud lists web apps only at startup.
+      - ./photo-locations/web/dist:/var/lib/opencloud/web/assets/apps/photo-locations:ro
+
+  photo-locations-api:
+    build: ./photo-locations/api
+    image: photo-locations-api:local
+    # no published port: only OpenCloud's proxy may talk to it
+    networks:
+      opencloud-net:
+    environment:
+      # internal address, no TLS between the containers
+      OC_INTERNAL_URL: http://opencloud:9200
+      GOOGLE_MAPS_API_KEY: ${GOOGLE_MAPS_API_KEY:-} # optional, empty = OpenStreetMap
+      GOOGLE_MAPS_MAP_ID: ${GOOGLE_MAPS_MAP_ID:-}
+    volumes:
+      - photo-locations-data:/data # cache of capture times and locations, RAW previews
+    logging:
+      driver: ${LOG_DRIVER:-local}
+    restart: always
+
+volumes:
+  photo-locations-data:
