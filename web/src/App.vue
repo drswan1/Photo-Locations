@@ -65,8 +65,8 @@
       <button v-if="store.scan.running" class="pl-link" @click="store.cancelScan()">stop</button>
     </div>
     <div v-else-if="store.scan.phase === 'done'" class="pl-scanbar pl-scanbar-done">
-      {{ store.items.length }} photos and videos · {{ withDate }} with a capture date ·
-      {{ locatedCount }} with a location · {{ store.items.length - locatedCount }} without
+      {{ store.items.length }} photos and videos · {{ store.counts.dated }} with a capture date ·
+      {{ store.counts.located }} with a location · {{ store.items.length - store.counts.located }} without
       <span v-if="store.scan.errors.length" class="pl-error" :title="store.scan.errors.join('\n')">
         · {{ store.scan.errors.length }} problem{{ store.scan.errors.length === 1 ? '' : 's' }}
       </span>
@@ -85,7 +85,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { onMounted, ref, watch } from 'vue'
 import { useRoute } from '@opencloud-eu/web-pkg'
 import { provideStore } from './store'
 import FolderPicker from './components/FolderPicker.vue'
@@ -98,8 +98,6 @@ const route = useRoute()
 const pickerOpen = ref(false)
 const optionsOpen = ref(false)
 
-const locatedCount = computed(() => store.items.filter((i) => i.location).length)
-const withDate = computed(() => store.items.filter((i) => i.taken).length)
 
 const onPickerDone = () => {
   pickerOpen.value = false

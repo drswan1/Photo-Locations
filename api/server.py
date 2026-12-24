@@ -2,8 +2,9 @@
 """Photo Locations API, the backend of the OpenCloud "Photo Locations" web app.
 
 Reads capture times and GPS locations of photos/videos (its own reader for common formats,
-ExifTool for the rest) and writes new locations into them with ExifTool. It runs behind the OpenCloud proxy (route /photo-locations-api/ in OpenCloud's proxy.yaml):
-the proxy checks the sign-in and forwards the user's bearer token. The backend asks OpenCloud
+ExifTool for the rest) and writes new locations into them with ExifTool. It runs behind the
+OpenCloud proxy (route /photo-locations-api/ in OpenCloud's proxy.yaml): the proxy checks the
+sign-in and forwards the user's bearer token. The backend asks OpenCloud
 whose token it is (Graph /me, once per token) and trusts no header for that. Every file access
 goes through OpenCloud's WebDAV API with that token, so OpenCloud enforces the user's
 permissions. This service has no access to the storage itself and keeps no state besides a
@@ -91,7 +92,11 @@ PREVIEW_CONCURRENCY = int(os.environ.get("PREVIEW_CONCURRENCY", "6"))
 # preview from the whole file.
 IMAGE_PREVIEW_EXTS = {"jpg", "jpeg", "jpe", "png", "webp", "tif", "tiff"}
 IMAGE_PREVIEW_MAX_BYTES = int(os.environ.get("IMAGE_PREVIEW_MAX_BYTES", str(64 * 1024**2)))
-IMAGE_PREVIEW_MAX_PIXELS = 60_000_000  # JPEGs are decoded at 1/8 size, other formats whole
+IMAGE_PREVIEW_MAX_PIXELS = 60_000_000  # JPEGs are decoded at 1/8 size, other formats whole ...
+PROGRESSIVE_MAX_PIXELS = 50_000_000  # ... and so are progressive JPEGs, inside the decoder
+OWN_CHECK_MAX_BYTES = 128 * 1024**2  # larger JPEGs are checked by ExifTool, not in memory
+SCAN_TIMEOUT, SCAN_FILE_TIMEOUT = 60, 15  # seconds for ExifTool: files of a scan together, one alone
+GAVE_UP = "ExifTool could not read this file"
 WRITE_CONCURRENCY = int(os.environ.get("WRITE_CONCURRENCY", "6"))
 METADATA_CONCURRENCY = int(os.environ.get("METADATA_CONCURRENCY", "3"))
 # exiftool processes that keep running (see photo_meta._Pool); each uses about 45 MB
@@ -460,28 +465,50 @@ def ep_config(user, token, body):
     }
 
 
-def _fetch_head_tail(token, space_id, f):
-    """The head and tail of a file (all of it if it is small): (head, tail, size, etag). The
-    metadata of all supported formats is there (the moov atom at the end of videos too)."""
-    path = dav_path(space_id, f["path"])
-    size = f["size"]
-    if size <= HEAD_BYTES + TAIL_BYTES:
-        st, h, data = oc_request("GET", path, token, limit=HEAD_BYTES + TAIL_BYTES + 1)
-        if st != 200:
-            raise upstream_error(st, "read the file")
-        return data, b"", len(data), norm_etag(h.get("etag"))
-    st, h, head = oc_request("GET", path, token, headers={"Range": f"bytes=0-{HEAD_BYTES - 1}"}, limit=HEAD_BYTES)
+def _fetch_head(token, space_id, f):
+    """The first HEAD_BYTES of a file: (head, size of the file, etag)."""
+    wanted = {"Range": f"bytes=0-{HEAD_BYTES - 1}"} if f["size"] > HEAD_BYTES else {}
+    st, h, head = oc_request("GET", dav_path(space_id, f["path"]), token, headers=wanted, limit=HEAD_BYTES)
     if st not in (200, 206):
         raise upstream_error(st, "read the file")
-    m = re.search(r"/(\d+)\s*$", h.get("content-range", ""))
-    total = int(m.group(1)) if m else size
-    tail = b""
-    if st == 206 and total > HEAD_BYTES:
-        start = max(HEAD_BYTES, total - TAIL_BYTES)
-        st2, _, tail = oc_request("GET", path, token, headers={"Range": f"bytes={start}-{total - 1}"}, limit=TAIL_BYTES)
-        if st2 != 206:
-            tail = b""
-    return head, tail, total, norm_etag(h.get("etag"))
+    m = re.search(r"/(\d+)\s*$", h.get("content-range", "")) if st == 206 else None
+    size = int(m.group(1) if m else h.get("content-length") or 0)
+    return head, max(size, len(head)), norm_etag(h.get("etag"))
+
+
+def _fetch_tail(token, space_id, f, size):
+    """The last TAIL_BYTES of a file, without what the head has already."""
+    start = max(HEAD_BYTES, size - TAIL_BYTES)
+    if start >= size:
+        return b""
+    st, _, tail = oc_request("GET", dav_path(space_id, f["path"]), token,
+                             headers={"Range": f"bytes={start}-{size - 1}"}, limit=TAIL_BYTES)
+    return tail if st == 206 else b""
+
+
+def _read_file(token, space_id, f):
+    """Capture time and location of a file: (summary, etag, None), or (None, etag, item) when
+    ExifTool has to read it (_read_with_exiftool). Most photos need one request: their metadata is
+    in the head, and the own reader (fast_meta) tells when the end of the file could add something."""
+    ext = pm.ext_of(f["path"])
+    head, size, etag = _fetch_head(token, space_id, f)
+    tail = None
+    if ext in fast_meta.FAST_EXTS:
+        try:
+            rec, more, ended = fast_meta.read_more(head, b"", size, ext)
+            if more:
+                tail = _fetch_tail(token, space_id, f, size)
+                rec, _, ended = fast_meta.read_more(head, tail, size, ext)
+            summary = pm.summarize(rec)
+            if ended or summary["taken"] or summary["location"]:
+                return summary, etag, None
+        except ApiError:
+            raise
+        except Exception as e:  # noqa: BLE001 - ExifTool reads what the own reader trips over
+            log(f"own metadata reader failed on a .{ext} file ({type(e).__name__}), ExifTool reads it")
+    if tail is None:
+        tail = _fetch_tail(token, space_id, f, size)
+    return None, etag, (ext, head, tail, size)
 
 
 def _sparse_copy(local, head, tail, total):
@@ -496,32 +523,27 @@ def _sparse_copy(local, head, tail, total):
     return local
 
 
-def read_metadata(items):
-    """Summaries of files from their head and tail; items are (ext, head, tail, size). The own
-    reader (fast_meta) answers for the types it was checked on. ExifTool reads all other types,
-    files in which the own reader finds neither a capture time nor a location, and files it fails
-    on. Returns the summaries in the order of `items` and how many files ExifTool read."""
-    out, rest = [None] * len(items), []
-    for i, (ext, head, tail, size) in enumerate(items):
-        if ext in fast_meta.FAST_EXTS:
-            try:
-                summary = pm.summarize(fast_meta.read(head, tail, size, ext))
-                if summary["taken"] or summary["location"]:
-                    out[i] = summary
-                    continue
-            except Exception as e:  # noqa: BLE001 - ExifTool reads what the own reader trips over
-                log(f"own metadata reader failed on a .{ext} file ({type(e).__name__}), ExifTool reads it")
-        rest.append(i)
-    if rest:
-        tmpdir = tempfile.mkdtemp(dir=TMP_ROOT)
+def _read_with_exiftool(items):
+    """Summaries of files from their head and tail; items are (ext, head, tail, size). If ExifTool
+    gives up on them together, it gets each one alone: one file must not cost the others."""
+    if not items:
+        return []
+    tmpdir = tempfile.mkdtemp(dir=TMP_ROOT)
+    try:
+        paths = [_sparse_copy(os.path.join(tmpdir, f"{i}.{ext}"), *rest) for i, (ext, *rest) in enumerate(items)]
         try:
-            locals_ = {i: _sparse_copy(os.path.join(tmpdir, f"{i}.{items[i][0]}"), *items[i][1:]) for i in rest}
-            records = pm.read(list(locals_.values()))
-            for i, local in locals_.items():
-                out[i] = pm.summarize(records.get(local, {}))
-        finally:
-            shutil.rmtree(tmpdir, ignore_errors=True)
-    return out, len(rest)
+            records = pm.read(paths, timeout=SCAN_TIMEOUT)
+        except pm.ExifToolError:
+            records, end = {}, time.monotonic() + 2 * SCAN_TIMEOUT
+            for path in paths:
+                try:
+                    records.update(pm.read([path], timeout=SCAN_FILE_TIMEOUT) if time.monotonic() < end else {})
+                except pm.ExifToolError:
+                    pass
+                records.setdefault(path, {"ExifTool:Error": GAVE_UP})
+        return [pm.summarize(records.get(path, {})) for path in paths]
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
 
 
 def _file_args(f):
@@ -559,28 +581,31 @@ def ep_metadata(user, token, body):
     if not todo:
         return {"results": results}
     with META_SLOTS:
-        def fetch(f):
+        def read(f):
             try:
-                return _fetch_head_tail(token, space_id, f), None
+                return _read_file(token, space_id, f), None
             except ApiError as e:
                 return None, e
 
-        fetched = list(FETCH_POOL.map(fetch, todo))
-        for _, err in fetched:
+        answers = list(FETCH_POOL.map(read, todo))
+        for _, err in answers:
             if err is not None and err.status == 401:
                 raise err
-        for f, (res, err) in zip(todo, fetched):
+        for_exiftool = [res[2] for res, _ in answers if res and res[2]]
+        from_exiftool = iter(_read_with_exiftool(for_exiftool))
+        rows = []
+        for f, (res, err) in zip(todo, answers):
             if err is not None:
                 results[f["fileId"]] = {"error": err.message, "code": err.code}
-        ok = [(f, res) for f, (res, err) in zip(todo, fetched) if res]
-        summaries, by_exiftool = read_metadata([(pm.ext_of(f["path"]), *res[:3]) for f, res in ok])
-        rows = []
-        for (f, res), summary in zip(ok, summaries):
-            etag = res[3] or f["etag"]
+                continue
+            summary, etag, item = res
+            summary, etag = next(from_exiftool) if item else summary, etag or f["etag"]
             results[f["fileId"]] = dict(summary, etag=etag)
-            rows.append((f["fileId"], etag, summary))
+            if summary.get("error") != GAVE_UP:
+                rows.append((f["fileId"], etag, summary))
         cache_put_many(user, rows)
-    log(f"user={user[:8]} metadata space={space_id[-12:]} files={len(files)} read={len(todo)} exiftool={by_exiftool}")
+    log(f"user={user[:8]} metadata space={space_id[-12:]} files={len(files)} read={len(todo)} "
+        f"exiftool={len(for_exiftool)}")
     return {"results": results}
 
 
@@ -589,6 +614,51 @@ def _number(body, key, limit):
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or abs(value) > limit:
         raise ApiError(400, f"{key} must be a number between -{limit} and {limit}", code="bad-request")
     return float(value)
+
+
+def _picture_digest(data):
+    """Digest of everything in a JPEG that a viewer decodes: all segments but the APPn and comment
+    ones, and every byte from the image data on."""
+    h, pos = hashlib.sha256(), 2
+    while data[pos] == 0xFF:
+        m = data[pos + 1]
+        if m == 0xDA:
+            h.update(memoryview(data)[pos:])
+            return h.hexdigest(), pos
+        if m == 0xFF:
+            pos += 1
+        elif m in (0xD8, 0x01) or 0xD0 <= m <= 0xD7:
+            pos += 2
+        else:
+            end = pos + 2 + (data[pos + 2] << 8 | data[pos + 3])
+            if not (0xE0 <= m <= 0xEF or m == 0xFE):
+                h.update(data[pos:end])
+            pos = end
+    raise ValueError("no image data")
+
+
+def _own_look(local, ext):
+    """(metadata record, digest of the picture) of a JPEG, read here in a few ms; None if that
+    isn't enough to write into it safely."""
+    if ext not in ("jpg", "jpeg", "jpe") or os.path.getsize(local) > OWN_CHECK_MAX_BYTES:
+        return None
+    with open(local, "rb") as fh:
+        data = fh.read()
+    try:
+        rec, _, ended = fast_meta.read_more(data, b"", len(data), ext)
+        digest, picture = _picture_digest(data)
+    except Exception as e:  # noqa: BLE001 - ExifTool looks at what is odd
+        log(f"own check failed on a .{ext} file ({type(e).__name__}), ExifTool does it")
+        return None
+    # an XMP location has to be replaced as well, also one that is no valid coordinate
+    if data.find(b":GPSL", 0, picture) >= 0 and not {"XMP:GPSLatitude", "XMP:GPSLongitude"} <= set(rec):
+        return None
+    return (rec, digest) if ended else None
+
+
+def _exiftool_look(local):
+    rec = pm.read([local], with_hash=True)[local]  # metadata and image hash in one command
+    return rec, rec.get("ImageDataHash")
 
 
 def ep_location(user, token, body):
@@ -617,71 +687,83 @@ def ep_location(user, token, body):
                        retryAfter=5)
 
     with WRITE_SLOTS, tmp_space(2.2 * f["size"] + 200 * 1024**2):
-        tmpdir = tempfile.mkdtemp(dir=TMP_ROOT)
+        # The own check also covers what follows the picture in the file, where ExifTool may have
+        # to change something. If it objects, the write starts over with ExifTool's check.
+        return (_write_location(user, token, f, path, ext, lat, lon, clear, overwrite, own_check=True)
+                or _write_location(user, token, f, path, ext, lat, lon, clear, overwrite, own_check=False))
+
+
+def _write_location(user, token, f, path, ext, lat, lon, clear, overwrite, own_check):
+    """Downloads the file, changes its location, checks the result and uploads it. Returns the answer
+    of ep_location, or None if the own check found the picture changed."""
+    tmpdir = tempfile.mkdtemp(dir=TMP_ROOT)
+    try:
+        t0 = time.perf_counter()
+        local = os.path.join(tmpdir, f"file.{ext}")
         try:
-            t0 = time.perf_counter()
-            local = os.path.join(tmpdir, f"file.{ext}")
-            try:
-                # at most the size the scan saw: temporary space was reserved for that
-                with open(local, "wb") as out:
-                    st, h, _ = oc_request("GET", path, token, sink=out, limit=f["size"])
-            except ApiError as e:
-                if e.code == "too-large":
-                    raise ApiError(409, "the file changed since it was scanned, scan again", code="changed") from e
-                raise
-            if st != 200:
-                raise upstream_error(st, "download the file")
-            etag = norm_etag(h.get("etag"))
-            if f["etag"] and etag and etag != f["etag"]:
-                raise ApiError(409, "the file changed since it was scanned, scan again", code="changed")
+            # at most the size the scan saw: temporary space was reserved for that
+            with open(local, "wb") as out:
+                st, h, _ = oc_request("GET", path, token, sink=out, limit=f["size"])
+        except ApiError as e:
+            if e.code == "too-large":
+                raise ApiError(409, "the file changed since it was scanned, scan again", code="changed") from e
+            raise
+        if st != 200:
+            raise upstream_error(st, "download the file")
+        etag = norm_etag(h.get("etag"))
+        if f["etag"] and etag and etag != f["etag"]:
+            raise ApiError(409, "the file changed since it was scanned, scan again", code="changed")
 
-            t1 = time.perf_counter()
-            rec = pm.read([local], with_hash=True)[local]  # metadata and image hash in one command
-            hash_before = rec.get("ImageDataHash")
-            before = pm.summarize(rec)
-            size = os.path.getsize(local)
-            if clear and not before["location"]:
+        t1 = time.perf_counter()
+        look = _own_look(local, ext) if own_check else None
+        own_check = look is not None
+        rec, picture = look or _exiftool_look(local)
+        before = pm.summarize(rec)
+        size = os.path.getsize(local)
+        if clear and not before["location"]:
+            return {"status": "unchanged", "etag": etag, "size": size, "metadata": before}
+        if not clear and before["location"]:
+            if pm.matches(before["location"], lat, lon, ext):
                 return {"status": "unchanged", "etag": etag, "size": size, "metadata": before}
-            if not clear and before["location"]:
-                if pm.matches(before["location"], lat, lon, ext):
-                    return {"status": "unchanged", "etag": etag, "size": size, "metadata": before}
-                if not overwrite:
-                    return {"status": "skipped", "reason": "has-location", "etag": etag, "size": size,
-                            "metadata": before}
+            if not overwrite:
+                return {"status": "skipped", "reason": "has-location", "etag": etag, "size": size,
+                        "metadata": before}
 
-            pm.write(local, ext, rec, lat, lon, clear)
-            rec_after = pm.read([local], with_hash=True)[local]
-            after = pm.summarize(rec_after)
-            landed = after["location"] is None if clear else pm.matches(after["location"], lat, lon, ext)
-            if not landed:
-                raise ApiError(500, "the new location could not be verified, nothing was uploaded", code="verify")
-            if after["taken"] != before["taken"]:
-                raise ApiError(500, "the capture time changed unexpectedly, nothing was uploaded", code="verify")
-            if rec_after.get("ImageDataHash") != hash_before:
-                raise ApiError(500, "the image data changed unexpectedly, nothing was uploaded", code="verify")
+        pm.write(local, ext, rec, lat, lon, clear)
+        rec_after, picture_after = (own_check and _own_look(local, ext)) or _exiftool_look(local)
+        if own_check and picture_after != picture:
+            return None
+        after = pm.summarize(rec_after)
+        landed = after["location"] is None if clear else pm.matches(after["location"], lat, lon, ext)
+        if not landed:
+            raise ApiError(500, "the new location could not be verified, nothing was uploaded", code="verify")
+        if after["taken"] != before["taken"]:
+            raise ApiError(500, "the capture time changed unexpectedly, nothing was uploaded", code="verify")
+        if picture_after != picture:
+            raise ApiError(500, "the image data changed unexpectedly, nothing was uploaded", code="verify")
 
-            t2 = time.perf_counter()
-            size = os.path.getsize(local)
-            with open(local, "rb") as fh:
-                headers = {"Content-Type": "application/octet-stream"}
-                if etag:
-                    headers["If-Match"] = f'"{etag}"'
-                st, h, _ = oc_request("PUT", path, token, headers=headers, body=fh, body_len=size)
-            if st not in (200, 201, 204):
-                raise upstream_error(st, "save the file")
-            new_etag = norm_etag(h.get("etag") or h.get("oc-etag")) or propfind_etag(path, token)
-            cache_put(user, f["fileId"], new_etag, after)
-            t3 = time.perf_counter()
-            status = "cleared" if clear else "written"
-            where = "" if clear else f" to {lat:.5f},{lon:.5f}"
-            log(f"user={user[:8]} {status} file={f['fileId'][-12:]} ext={ext} size={size}{where} "
-                f"in {t3 - t0:.2f}s (get {t1 - t0:.2f}, exiftool {t2 - t1:.2f}, put {t3 - t2:.2f})")
-            return {"status": status, "etag": new_etag, "size": size, "metadata": after}
-        except pm.ExifToolError as e:
-            msg = str(e).replace(tmpdir + "/", "")  # no server paths in messages
-            raise ApiError(422, f"ExifTool could not write this file: {msg}", code="exiftool") from e
-        finally:
-            shutil.rmtree(tmpdir, ignore_errors=True)
+        t2 = time.perf_counter()
+        size = os.path.getsize(local)
+        with open(local, "rb") as fh:
+            headers = {"Content-Type": "application/octet-stream"}
+            if etag:
+                headers["If-Match"] = f'"{etag}"'
+            st, h, _ = oc_request("PUT", path, token, headers=headers, body=fh, body_len=size)
+        if st not in (200, 201, 204):
+            raise upstream_error(st, "save the file")
+        new_etag = norm_etag(h.get("etag") or h.get("oc-etag")) or propfind_etag(path, token)
+        cache_put(user, f["fileId"], new_etag, after)
+        t3 = time.perf_counter()
+        status = "cleared" if clear else "written"
+        where = "" if clear else f" to {lat:.5f},{lon:.5f}"
+        log(f"user={user[:8]} {status} file={f['fileId'][-12:]} ext={ext} size={size}{where} "
+            f"in {t3 - t0:.2f}s (get {t1 - t0:.2f}, exiftool {t2 - t1:.2f}, put {t3 - t2:.2f})")
+        return {"status": status, "etag": new_etag, "size": size, "metadata": after}
+    except pm.ExifToolError as e:
+        msg = str(e).replace(tmpdir + "/", "")  # no server paths in messages
+        raise ApiError(422, f"ExifTool could not write this file: {msg}", code="exiftool") from e
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
 
 
 VERSION_HREF_RE = re.compile(r"/remote\.php/dav/meta/[^/\s?#]+/v/[^/\s?#]+")
@@ -721,8 +803,9 @@ def ep_restore(user, token, body):
         new_etag, size, meta = "", 0, None
         try:
             new_etag, size = propfind_stat(path, token)
-            head, tail, total, _ = _fetch_head_tail(token, space_id, dict(f, size=size))
-            meta = read_metadata([(ext, head, tail, total)])[0][0]
+            meta, _, item = _read_file(token, space_id, dict(f, size=size))
+            if item:
+                meta = _read_with_exiftool([item])[0]
             cache_put(user, f["fileId"], new_etag, meta)
         except Exception as e:  # noqa: BLE001
             log(f"user={user[:8]} restored file={f['fileId'][-12:]}, reading it again failed: {e!r}")
@@ -762,6 +845,22 @@ def _preview_file(user, file_id, etag):
     return os.path.join(PREVIEW_DIR, k[:2], k + ".jpg")
 
 
+def _raw_previews(head, size, ext):
+    """Where the previews in a RAW file are, and its orientation."""
+    if ext in fast_meta.FAST_EXTS:
+        try:
+            regions, orientation = fast_meta.raw_previews(head, size)
+            if regions:
+                return regions, orientation
+        except Exception as e:  # noqa: BLE001 - ExifTool looks at what is odd
+            log(f"own preview search failed on a .{ext} file ({type(e).__name__}), ExifTool does it")
+    tmpdir = tempfile.mkdtemp(dir=TMP_ROOT)
+    try:
+        return pm.preview_regions(_sparse_copy(os.path.join(tmpdir, "head." + ext), head, b"", size))
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
 def _make_preview(token, path, ext):
     """The embedded JPEG preview of a RAW file, scaled to PREVIEW_PX and turned upright.
     Reads only the file's head (where the preview's position is stored) and the preview itself."""
@@ -770,15 +869,7 @@ def _make_preview(token, path, ext):
         raise upstream_error(st, "read the file")
     m = re.search(r"/(\d+)\s*$", h.get("content-range", ""))
     total = int(m.group(1)) if m else len(head)
-    tmpdir = tempfile.mkdtemp(dir=TMP_ROOT)
-    try:
-        local = os.path.join(tmpdir, "head." + ext)
-        with open(local, "wb") as out:
-            out.truncate(total)
-            out.write(head)
-        regions, orientation = pm.preview_regions(local)
-    finally:
-        shutil.rmtree(tmpdir, ignore_errors=True)
+    regions, orientation = _raw_previews(head, total, ext)
     for start, length in regions:
         if start + length > total:
             continue
@@ -792,7 +883,7 @@ def _make_preview(token, path, ext):
         if data[:2] != b"\xff\xd8":
             continue
         try:
-            img = Image.open(BytesIO(data))
+            img = Image.open(BytesIO(data), formats=("JPEG",))
             img.draft("RGB", (PREVIEW_PX, PREVIEW_PX))
             img = img.convert("RGB")
             img.thumbnail((PREVIEW_PX, PREVIEW_PX))
@@ -817,8 +908,11 @@ def _make_image_preview(token, path, ext):
         if st != 200:
             raise upstream_error(st, "read the file")
         try:
-            with Image.open(local) as img:
-                if img.format != "JPEG" and img.width * img.height > IMAGE_PREVIEW_MAX_PIXELS:
+            # only what IMAGE_PREVIEW_EXTS promises: Pillow would open some 40 other formats
+            with Image.open(local, formats=("JPEG", "PNG", "WEBP", "TIFF")) as img:
+                pixels = img.width * img.height
+                if (img.info.get("progressive") and pixels > PROGRESSIVE_MAX_PIXELS
+                        or img.format not in ("JPEG", "MPO") and pixels > IMAGE_PREVIEW_MAX_PIXELS):
                     raise ApiError(404, "this file has no preview", code="no-preview")
                 try:
                     orientation = img.getexif().get(0x0112)

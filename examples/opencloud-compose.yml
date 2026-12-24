@@ -24,7 +24,13 @@ services:
       GOOGLE_MAPS_API_KEY: ${GOOGLE_MAPS_API_KEY:-} # optional, empty = OpenStreetMap
       GOOGLE_MAPS_MAP_ID: ${GOOGLE_MAPS_MAP_ID:-}
     volumes:
-      - photo-locations-data:/data # cache of capture times and locations, RAW previews
+      - photo-locations-data:/data # cache, previews, and copies of the files being written
+    # It reads other people's files, so it gets no rights, a read-only system and limits.
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 4g
+    pids_limit: 512
     logging:
       driver: ${LOG_DRIVER:-local}
     restart: always

@@ -1,3 +1,4 @@
+import { toRaw } from 'vue'
 import type { DayGroup, GeoPoint, HourGroup, PhotoItem, Suggestion } from './types'
 
 export const NO_DATE_KEY = 'no-date'
@@ -34,21 +35,63 @@ export const hourLabel = (hour: number): string => `${pad(hour)}:00 – ${pad(ho
 
 export const timeOf = (item: PhotoItem): string => (item.taken ? item.taken.slice(11, 19) : '')
 
-const byTaken = (a: PhotoItem, b: PhotoItem) =>
-  (a.taken || '').localeCompare(b.taken || '') || a.name.localeCompare(b.name)
+// Large libraries are grouped again and again while a scan runs. So this reads the plain objects
+// behind Vue's proxies (toRaw) and compares ISO times as they are; only names need the collator.
+const collator = new Intl.Collator()
+export const compareText = collator.compare
+const compare = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0)
+const byTaken = (a: PhotoItem, b: PhotoItem) => {
+  const [x, y] = [toRaw(a), toRaw(b)]
+  return compare(x.taken || '', y.taken || '') || compareText(x.name, y.name)
+}
+const countLocated = (items: PhotoItem[]) => items.reduce((n, i) => n + (toRaw(i).location ? 1 : 0), 0)
+
+/** The items of each space in lists of at most `size`. */
+export const batches = <T extends { spaceId: string }>(items: T[], size: number) => {
+  const bySpace = new Map<string, T[]>()
+  for (const item of items) {
+    const list = bySpace.get(item.spaceId)
+    if (list) {
+      list.push(item)
+    } else {
+      bySpace.set(item.spaceId, [item])
+    }
+  }
+  const out: { spaceId: string; list: T[] }[] = []
+  for (const [spaceId, list] of bySpace) {
+    for (let i = 0; i < list.length; i += size) {
+      out.push({ spaceId, list: list.slice(i, i + size) })
+    }
+  }
+  return out
+}
+
+/** The first `limit` items of the sections; `all` keeps what the section holds. */
+export const firstItems = <T, S extends { items: T[] }>(sections: S[], limit: number) => {
+  const out: (S & { all: T[] })[] = []
+  for (const section of sections) {
+    if (limit <= 0) {
+      break
+    }
+    out.push({ ...section, items: section.items.slice(0, limit), all: section.items })
+    limit -= section.items.length
+  }
+  return out
+}
 
 export const buildGroups = (items: PhotoItem[], newestFirst: boolean): DayGroup[] => {
   const days = new Map<string, PhotoItem[]>()
   const noDate: PhotoItem[] = []
   for (const item of items) {
-    if (!item.metaLoaded) {
+    const { metaLoaded, taken } = toRaw(item)
+    if (!metaLoaded) {
       continue
     }
-    if (!item.taken) {
+    if (!taken) {
       noDate.push(item)
       continue
     }
-    const key = item.taken.slice(0, 10)
+    const key = taken.slice(0, 10)
     const list = days.get(key)
     if (list) {
       list.push(item)
@@ -61,7 +104,7 @@ export const buildGroups = (items: PhotoItem[], newestFirst: boolean): DayGroup[
     list.sort(byTaken)
     const hours = new Map<number, PhotoItem[]>()
     for (const item of list) {
-      const hour = Number(item.taken!.slice(11, 13))
+      const hour = Number(toRaw(item).taken!.slice(11, 13))
       const hl = hours.get(hour)
       if (hl) {
         hl.push(item)
@@ -77,26 +120,26 @@ export const buildGroups = (items: PhotoItem[], newestFirst: boolean): DayGroup[
         hour,
         label: hourLabel(hour),
         items: hl,
-        located: hl.filter((i) => i.location).length
+        located: countLocated(hl)
       }))
     groups.push({
       key,
       label: dayLabel(key),
       items: list,
       hours: hourGroups,
-      located: list.filter((i) => i.location).length,
+      located: countLocated(list),
       noDate: false
     })
   }
-  groups.sort((a, b) => (newestFirst ? b.key.localeCompare(a.key) : a.key.localeCompare(b.key)))
+  groups.sort((a, b) => (newestFirst ? compare(b.key, a.key) : compare(a.key, b.key)))
   if (noDate.length) {
-    noDate.sort((a, b) => a.path.localeCompare(b.path))
+    noDate.sort((a, b) => compareText(toRaw(a).path, toRaw(b).path))
     groups.push({
       key: NO_DATE_KEY,
       label: 'No capture date',
       items: noDate,
       hours: [],
-      located: noDate.filter((i) => i.location).length,
+      located: countLocated(noDate),
       noDate: true
     })
   }

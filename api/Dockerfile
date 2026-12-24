@@ -7,7 +7,7 @@ RUN apk upgrade --no-cache \
  && adduser -D -H -u 10001 -s /sbin/nologin photoloc \
  && mkdir -p /data && chown photoloc:photoloc /data
 COPY fast_meta.py photo_meta.py server.py /app/
-ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 DATA_DIR=/data TMP_DIR=/tmp/photo-locations
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 DATA_DIR=/data TMP_DIR=/data/tmp
 USER photoloc
 VOLUME /data
 EXPOSE 8080

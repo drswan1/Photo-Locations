@@ -35,14 +35,14 @@ browser ──► OpenCloud proxy ─────────────► pho
             passes the token on              ExifTool
 ```
 
-To read capture times and locations, the backend fetches only the first and last 128 KiB of a
-file and caches the result per user, so rescans are fast. JPEG, PNG, WebP, HEIC, ARW, DNG, CR2,
-MP4 and MOV files are read by its own reader (`api/fast_meta.py`) in 0.1-0.7 ms instead of
-ExifTool's 3-35 ms; it gave ExifTool's answers for all 47,084 photos and videos of a real library.
-ExifTool reads all other types and every file in which the own reader finds neither a capture
-time nor a location. To write a location, it downloads the
-file, changes it with ExifTool, verifies the result and uploads it again, but only if nobody
-changed the file in the meantime. OpenCloud keeps the replaced content as a version of the file;
+To read capture times and locations, the backend fetches only the first 128 KiB of a file (and the
+last 128 KiB where they matter, as in videos and HEIC files) and caches the result per user, so
+rescans are fast. JPEG, PNG, WebP, HEIC, ARW, DNG, CR2, MP4 and MOV files are read by its own reader
+(`api/fast_meta.py`) in 0.1-0.7 ms instead of ExifTool's 3-35 ms. Checked on a real library of
+about 47,000 photos and videos, it gave the same answers as ExifTool. ExifTool reads all other
+types, and files whose metadata the own reader can't follow to its end. To write a location, the
+backend downloads the file, changes it with ExifTool, verifies the result and uploads it again,
+but only if nobody changed the file in the meantime. OpenCloud keeps the replaced content as a version of the file;
 **Undo** asks OpenCloud to restore that version. The backend has no access to OpenCloud's storage
 and needs no admin rights.
 
@@ -204,7 +204,8 @@ Platform's pricing.
    choice. Subfolders are included. Hidden folders and folders named `thumbs`, `encoded-video`,
    `.Trash` or `@eaDir` are skipped; the ⚙ options change that. You can also right-click a
    folder in Files and choose **Photo locations**.
-2. **Scan** lists the photos and videos and reads their capture times and locations.
+2. **Scan** lists the photos and videos and reads their capture times and locations. Another scan
+   while the page stays open asks OpenCloud only for the folders in which something changed.
 3. **Groups** (left): days, newest first, each with its hours. The counts show how many photos
    have a location (red: none, orange: some, green: all). **No capture date** collects the files
    without one; an option uses the file's modification time for them instead.
@@ -243,11 +244,12 @@ share, a format ExifTool can't write, or a file larger than `MAX_WRITE_BYTES`.
 
 Before the upload, the backend checks three things: the new location is in the file, the capture
 time didn't change, and the image data didn't change (it compares a hash of the image data
-without the metadata). The upload uses `If-Match`, so it never overwrites a file that changed in
-the meantime.
+without the metadata). For JPEGs it does this itself, so ExifTool's work is checked by other code;
+for other types ExifTool reads the file again. The upload uses `If-Match`, so it never overwrites a
+file that changed in the meantime.
 
 Writes run in parallel (`WRITE_CONCURRENCY`) and ExifTool keeps running between files, so a JPEG
-takes about 0.1 s on the server and a 50 MB RAW about 0.5 s. With many large files, saving them
+takes less than 0.1 s on the server and a 50 MB RAW about 0.5 s. With many large files, saving them
 into OpenCloud's storage is usually what limits the speed.
 
 **Storage:** OpenCloud keeps the previous content of every changed file as a version, a full
@@ -278,7 +280,7 @@ Environment variables of the backend (`photo-locations-api`):
 | `EXIFTOOL_PROCESSES` | `WRITE_CONCURRENCY + METADATA_CONCURRENCY + 2` | ExifTool processes kept running (about 45 MB of memory each); idle ones end after 10 minutes |
 | `HEAD_BYTES`, `TAIL_BYTES` | `131072` (128 KiB) each | how much of each file's start and end is read for metadata |
 | `DATA_DIR` | `/data` | metadata cache, previews and the notes each user hid (a volume in the examples) |
-| `TMP_DIR` | `/tmp/photo-locations` | copies of the files being written; each write reserves about twice its file size and waits while parallel writes leave too little |
+| `TMP_DIR` | `/data/tmp` | copies of the files being written; each write reserves about twice its file size and waits while parallel writes leave too little |
 | `PORT` | `8080` | port the backend listens on |
 | `TZ` | `UTC` | time zone of the log |
 
@@ -320,6 +322,8 @@ in your compose file, for example `dockhand.update: "false"` or `wud.watch: "fal
 - **Backend:** `api/server.py` (HTTP API, WebDAV client, caches), `api/photo_meta.py` (ExifTool
   reading and writing) and `api/fast_meta.py` (reading capture times and locations of common
   formats without ExifTool). Apply changes with `docker compose up -d --build photo-locations-api`.
+- **Tests:** `./test.sh` runs them in Docker: the backend's (`api/tests/`) with the real ExifTool and
+  Pillow against a small stand-in for OpenCloud, and the web app's (`web/tests/`) with Node.js.
 
 The API sits behind OpenCloud's sign-in: `GET /photo-locations-api/v1/config`,
 `POST /photo-locations-api/v1/metadata`, `POST /photo-locations-api/v1/location`,
@@ -342,9 +346,15 @@ The API sits behind OpenCloud's sign-in: `GET /photo-locations-api/v1/config`,
 - **Undo** restores a version only while the file still has the etag the write gave it, and only
   the version with the etag the file had before the write. It uses OpenCloud's own version
   restore with the user's token, like the **Versions** panel in Files.
-- **Own metadata reader:** it parses only the 256 KiB fetched of each file, in Python, with limits
-  on the entries, boxes and items it reads, so a damaged or crafted file can't keep it busy. A
-  file it fails on goes to ExifTool.
+- **Own metadata reader:** it parses what was fetched of a file (at most 256 KiB in a scan) in
+  Python, and gives up when a file asks for more work than any normal photo needs, so a damaged or
+  crafted file can't keep it busy; `api/tests/` holds such files. A file it gives up on goes to
+  ExifTool, which gets a minute for the files of a request and then 15 seconds for each file alone,
+  so one file can't cost the others their answers.
+- **Previews:** Pillow may open only JPEG, PNG, WebP and TIFF, whatever a file's name says, and only
+  up to a size that keeps one preview below about half a gigabyte of memory.
+- **Container:** the compose examples run the backend without capabilities, with a read-only system,
+  and with limits on memory and processes. Only its data volume is writable.
 - **ExifTool:** only fixed arguments are used: the GPS tags with numbers, and file names chosen
   by the backend. ExifTool features that can run code from file metadata (copying tags,
   `-struct`) are not used. Files are processed in temporary copies; nothing is uploaded unless
@@ -415,6 +425,8 @@ Locations written into files stay in them.
 - Photos are grouped by the time the camera recorded, its local time. Videos store UTC and are
   shown in the browser's time zone.
 - HEIC files and videos show a thumbnail only if OpenCloud makes one; otherwise they show an icon.
+- The backend makes no previews of progressive JPEGs above 50 megapixels and of PNG, WebP and TIFF
+  files above 60 megapixels.
 - OpenCloud's thumbnailer refuses some ordinary photos, for example JPEGs with a zero-length EXIF
   entry (some Huawei phones write an empty `DocumentName`). For JPEG, PNG, WebP and TIFF files the
   backend then makes the preview itself, from the whole file (up to `IMAGE_PREVIEW_MAX_BYTES`).
@@ -446,15 +458,18 @@ their own licenses (see [Third-party software and services](#third-party-softwar
 photo-locations/
 ├── .github/FUNDING.yml  the Ko-fi link behind GitHub's Sponsor button
 ├── web/                 OpenCloud web extension (Vue 3, @opencloud-eu/extension-sdk 8.2.4)
-│   └── src/             index.ts (app, menu entry, folder action), App.vue, components/,
-│                        store.ts (scan, groups, selection, writes), grouping.ts, api.ts,
-│                        map/ (google.ts, osm.ts with Leaflet, nominatim.ts)
+│   ├── src/             index.ts (app, menu entry, folder action), App.vue, components/,
+│   │                    store.ts (scan, groups, selection, writes), listing.ts, grouping.ts,
+│   │                    throttle.ts, api.ts, map/ (google.ts, osm.ts with Leaflet, nominatim.ts)
+│   └── tests/           tests of listing, grouping and throttling
 ├── api/                 backend: Python (standard library), ExifTool and Pillow on Alpine
 │   ├── server.py        HTTP API, WebDAV client, caches
 │   ├── fast_meta.py     reading capture times and locations of common formats
-│   └── photo_meta.py    reading and writing metadata with ExifTool
+│   ├── photo_meta.py    reading and writing metadata with ExifTool
+│   └── tests/           tests with crafted files and a stand-in for OpenCloud
 ├── examples/            compose files, proxy route, Content-Security-Policy sources
 ├── build.sh             builds web/dist in Docker
 ├── deploy.sh            updates a running installation
+├── test.sh              runs all tests in Docker
 └── LICENSE              Apache License 2.0
 ```

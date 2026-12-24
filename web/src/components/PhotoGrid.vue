@@ -18,12 +18,12 @@
           <oc-button size="small" appearance="outline" @click="store.selectOnly(() => false)">none</oc-button>
         </div>
       </header>
-      <div class="pl-grid-scroll">
-        <template v-for="section in sections" :key="section.key">
+      <div ref="scroller" class="pl-grid-scroll">
+        <template v-for="section in shown" :key="section.key">
           <div v-if="section.label" class="pl-grid-section">
             <span>{{ section.label }}</span>
-            <span class="pl-muted">{{ section.items.length }}</span>
-            <button class="pl-link" @click="selectSection(section.items)">select</button>
+            <span class="pl-muted">{{ section.all.length }}</span>
+            <button class="pl-link" @click="selectSection(section.all)">select</button>
             <button class="pl-link" @click="store.activate(section.key)">open hour</button>
           </div>
           <div class="pl-grid">
@@ -39,6 +39,7 @@
             />
           </div>
         </template>
+        <p v-if="limit < flat.length" ref="more" class="pl-muted pl-pad">{{ flat.length - limit }} more…</p>
       </div>
     </template>
     <div v-else class="pl-empty">
@@ -56,9 +57,10 @@
 </template>
 
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { usePreviewService } from '@opencloud-eu/web-pkg'
 import { useApi } from '../api'
+import { firstItems } from '../grouping'
 import { useStore } from '../store'
 import PhotoTile from './PhotoTile.vue'
 import type { PhotoItem } from '../types'
@@ -77,6 +79,38 @@ const sections = computed(() => {
   return store.activeDay.hours.map((h) => ({ key: h.key, label: h.label, items: h.items }))
 })
 const flat = computed(() => sections.value.flatMap((s) => s.items))
+
+// A group can hold thousands of photos: tiles are added as the end of the list comes near
+const TILES = 200
+const limit = ref(TILES)
+const shown = computed(() => firstItems<PhotoItem, (typeof sections.value)[number]>(sections.value, limit.value))
+const scroller = ref<HTMLElement>()
+const more = ref<HTMLElement>()
+let observer: IntersectionObserver | null = null
+watch(
+  () => store.activeKey,
+  () => {
+    limit.value = TILES
+    scroller.value?.scrollTo(0, 0)
+  }
+)
+watch(
+  [more, limit],
+  () => {
+    observer?.disconnect()
+    if (more.value) {
+      const add = (entries: IntersectionObserverEntry[]) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          limit.value += TILES
+        }
+      }
+      observer = new IntersectionObserver(add, { root: scroller.value, rootMargin: '1500px' })
+      observer.observe(more.value)
+    }
+  },
+  { flush: 'post' }
+)
+onBeforeUnmount(() => observer?.disconnect())
 
 // previews: at most 6 requests at a time, cached per file version
 const cache = new Map<string, Promise<string | undefined>>()

@@ -6,8 +6,11 @@ file, as the backend fetches them, and returns a record with ExifTool's tag name
 photo_meta.summarize() works on it unchanged.
 
 Only the types in FAST_EXTS are read here; their answers were compared with ExifTool's on a real
-photo library. server.py asks ExifTool for all other types and for files in which this module finds
-neither a capture time nor a location. Writing stays with ExifTool.
+photo library. server.py asks ExifTool for all other types, and for files whose metadata this module
+could not follow to its end. Writing stays with ExifTool.
+
+The files are other people's data: MAX_WORK bounds what is done for one file. A file that asks for
+more raises TooMuch.
 """
 
 import re
@@ -19,17 +22,43 @@ FAST_EXTS = frozenset({"jpg", "jpeg", "jpe", "png", "webp", "heic", "arw", "dng"
 TYPE_SIZE = (0, 1, 1, 2, 4, 8, 1, 1, 2, 4, 8, 4, 8, 4)  # bytes per value, by TIFF type
 TIFF_RAW = {"arw", "sr2", "srf", "cr2", "nef", "nrw", "orf", "rw2", "pef", "srw", "erf", "mos", "3fr", "iiq", "dng",
             "gpr", "dcr"}
+MAX_WORK = 6 << 20  # bytes looked at for one file (normal files need far less than 1 MiB)
+MAX_XMP = 1 << 20  # longest XMP text that is read
+MAX_PREFIXES = 3  # prefixes tried for one XMP namespace
+MAX_HITS = 50  # places looked at for one XMP property
 MAX_ITEM_BYTES = 1 << 20  # largest HEIF Exif/XMP item that is read
+MAX_PREVIEW = 6 << 20  # largest embedded preview of a RAW file
 MAX_EXTENTS = 10000  # HEIF item locations read at most (a damaged iloc box can't keep the reader busy)
+
+
+class TooMuch(Exception):
+    """The file asks for more work than any normal file needs."""
+
+
+class Work:
+    """What reading one file took: shared by the file and the blocks inside it."""
+
+    __slots__ = ("left", "missed", "ended")
+
+    def __init__(self):
+        self.left = MAX_WORK
+        self.missed = False  # bytes were wanted that lie behind the head
+        self.ended = False  # the walk came to where no metadata follows
+
+    def use(self, n):
+        self.left -= n + 16
+        if self.left < 0:
+            raise TooMuch
 
 
 class Src:
     """Head and tail of a file of `size` bytes; get() returns None for bytes that weren't fetched
     (where ExifTool, reading the sparse copy, sees zeros)."""
 
-    __slots__ = ("head", "tail", "size", "tail_start")
+    __slots__ = ("head", "tail", "size", "tail_start", "work")
 
-    def __init__(self, head, tail, size):
+    def __init__(self, head, tail, size, work=None):
+        self.work = work or Work()
         if len(head) + len(tail) > size:
             tail = b""
         self.head, self.tail, self.size = head, tail, max(size, len(head))
@@ -40,8 +69,11 @@ class Src:
         if off < 0 or n < 0 or end > self.size:
             return None
         if end <= len(self.head):
+            self.work.use(n)
             return self.head[off:end]
+        self.work.missed = True
         if off >= self.tail_start:
+            self.work.use(n)
             return self.tail[off - self.tail_start:end - self.tail_start]
         return None
 
@@ -51,8 +83,8 @@ class Buf(Src):
 
     __slots__ = ()
 
-    def __init__(self, data):
-        super().__init__(data, b"", len(data))
+    def __init__(self, data, work):
+        super().__init__(data, b"", len(data), work)
 
 
 # --- EXIF (TIFF structures) -----------------------------------------------------------------
@@ -145,7 +177,7 @@ def exif(src, rec):
         elif tag == 0x8825:
             gps_ifd = t.uint(entry)
         elif tag == 0x02BC:
-            xmp(t.value(entry), rec)
+            xmp(t.value(entry), rec, src.work)
         elif tag in DATE_TAGS:
             s = t.string(entry)
             if s is not None:
@@ -199,7 +231,7 @@ def _xmp_value(text, prefix, name):
     """The value of property prefix:name, written as an attribute or as a simple element."""
     qname = f"{prefix}:{name}"
     start = 0
-    while True:
+    for _ in range(MAX_HITS):
         at = text.find(qname, start)
         if at < 0:
             return None
@@ -247,14 +279,18 @@ def _xmp_coord(v):
     return None if d is None else (-d if last and last in "SsWw" else d)
 
 
-def xmp(data, rec):
+def xmp(data, rec, work):
     if not data:
         return
+    data = data[:MAX_XMP]
+    work.use(len(data))
     text = data.decode("utf-8", "replace")
     prefixes = {}
     for p, uri in _XMLNS.findall(text):
         if uri in NS:
-            prefixes.setdefault(NS[uri], []).append(p)
+            known = prefixes.setdefault(NS[uri], [])
+            if p not in known and len(known) < MAX_PREFIXES:
+                known.append(p)
     if not prefixes:
         return
     for ns, name, key in (("exif", "DateTimeOriginal", "XMP:DateTimeOriginal"), ("ps", "DateCreated", "XMP:DateCreated"),
@@ -288,6 +324,7 @@ def jpeg(src, rec):
             pos += 2
             continue
         if m in (0xDA, 0xD9):  # image data: the metadata segments come before it
+            src.work.ended = True
             break
         n = h[2] << 8 | h[3]
         if n < 2:
@@ -296,15 +333,15 @@ def jpeg(src, rec):
             seg = src.get(pos + 4, n - 2)
             if seg is not None:
                 if seg[:5] == b"Exif\0" and len(seg) > 6:
-                    exif(Buf(seg[6:]), rec)
+                    exif(Buf(seg[6:], src.work), rec)
                 elif seg.startswith(XMP_SIG):
-                    xmp(seg[len(XMP_SIG):], rec)
+                    xmp(seg[len(XMP_SIG):], rec, src.work)
         pos += 2 + n
 
 
 def _inflate(data):
     try:
-        return zlib.decompressobj().decompress(data, 16 << 20)
+        return zlib.decompressobj().decompress(data, 2 * MAX_XMP)
     except zlib.error:
         return None
 
@@ -321,6 +358,7 @@ def _raw_profile(text):
 
 
 def png(src, rec):
+    src.work.ended = True  # chunks this walk can't reach lie in a hole, ExifTool can't reach them either
     rec["File:FileType"] = "PNG"
     pos = 8
     while True:
@@ -334,13 +372,13 @@ def png(src, rec):
             d = src.get(pos + 8, n)
             if d is not None:
                 if typ == b"eXIf":
-                    exif(Buf(d[6:] if d.startswith(b"Exif\0\0") else d), rec)
+                    exif(Buf(d[6:] if d.startswith(b"Exif\0\0") else d, src.work), rec)
                 else:
-                    _png_text(typ, d, rec)
+                    _png_text(src, typ, d, rec)
         pos += 12 + n
 
 
-def _png_text(typ, d, rec):
+def _png_text(src, typ, d, rec):
     key, sep, rest = d.partition(b"\0")
     if not sep or key not in (b"XML:com.adobe.xmp", b"Raw profile type exif", b"Raw profile type APP1"):
         return
@@ -354,17 +392,18 @@ def _png_text(typ, d, rec):
     if text is None:
         return
     if key == b"XML:com.adobe.xmp":
-        xmp(text, rec)
+        xmp(text, rec, src.work)
         return
     b = _raw_profile(text)
     if b:
         if b.startswith(XMP_SIG):
-            xmp(b[len(XMP_SIG):], rec)
+            xmp(b[len(XMP_SIG):], rec, src.work)
         else:
-            exif(Buf(b[6:] if b.startswith(b"Exif\0\0") else b), rec)
+            exif(Buf(b[6:] if b.startswith(b"Exif\0\0") else b, src.work), rec)
 
 
 def webp(src, rec):
+    src.work.ended = True  # as in png()
     rec["File:FileType"] = "WEBP"
     pos, first = 12, True
     while True:
@@ -379,9 +418,9 @@ def webp(src, rec):
             d = src.get(pos + 8, n)
             if d is not None:
                 if typ == b"EXIF":
-                    exif(Buf(d[6:] if d.startswith(b"Exif\0\0") else d), rec)
+                    exif(Buf(d[6:] if d.startswith(b"Exif\0\0") else d, src.work), rec)
                 else:
-                    xmp(d, rec)
+                    xmp(d, rec, src.work)
         pos += 8 + n + (n & 1)
 
 
@@ -491,7 +530,7 @@ def _bmff(src, rec):
         elif typ == b"meta":
             meta(src, s, e, rec)
         elif typ == b"uuid" and src.get(s, 16) == XMP_UUID:
-            xmp(src.get(s + 16, e - s - 16), rec)
+            xmp(src.get(s + 16, e - s - 16), rec, src.work)
 
 
 def moov(src, start, end, rec):
@@ -510,7 +549,7 @@ def moov(src, start, end, rec):
             if u == CR3_UUID:
                 cr3(src, s + 16, e, rec)
             elif u == XMP_UUID:
-                xmp(src.get(s + 16, e - s - 16), rec)
+                xmp(src.get(s + 16, e - s - 16), rec, src.work)
 
 
 def udta(src, start, end, rec):
@@ -523,7 +562,7 @@ def udta(src, start, end, rec):
         elif typ == b"meta":
             meta(src, s, e, rec)
         elif typ == b"XMP_":
-            xmp(src.get(s, e - s), rec)
+            xmp(src.get(s, e - s), rec, src.work)
 
 
 def meta(src, start, end, rec):
@@ -643,9 +682,9 @@ def heif(src, iinf, iloc, idat, rec):
             if is_exif is None or not ok or len(data) < 4:
                 continue
             if is_exif:
-                exif(Buf(data[4 + int.from_bytes(data[:4], "big"):]), rec)
+                exif(Buf(data[4 + int.from_bytes(data[:4], "big"):], src.work), rec)
             else:
-                xmp(data, rec)
+                xmp(data, rec, src.work)
     except _Missing:
         return
 
@@ -657,7 +696,7 @@ def cr3(src, start, end, rec):
         if typ not in (b"CMT1", b"CMT2", b"CMT4"):
             continue
         block = src.get(s, e - s)
-        t = Tiff(Buf(block)) if block else None
+        t = Tiff(Buf(block, src.work)) if block else None
         if t is None or not t.ok:
             continue
         if typ == b"CMT4":
@@ -668,9 +707,53 @@ def cr3(src, start, end, rec):
                     rec[DATE_TAGS[entry[0]]] = t.string(entry)
 
 
+def raw_previews(head, size):
+    """The JPEG previews in a TIFF-based RAW file as [(start, length)], largest first, and the
+    orientation of the photo. Needs the head of the file, where the directories are."""
+    src = Src(head, b"", size)
+    t = Tiff(src)
+    found, orientation, todo, seen = set(), 1, [t.ifd0] if t.ok else [], set()
+    while todo and len(seen) < 16:
+        off = todo.pop()
+        if off in seen:
+            continue
+        seen.add(off)
+        entries = {e[0]: e for e in t.ifd(off)}
+
+        def number(tag):
+            return t.uint(entries[tag]) if tag in entries else None
+
+        if off == t.ifd0:
+            orientation = number(0x0112) or 1
+        found.add((number(0x0201), number(0x0202)))  # JPEGInterchangeFormat and its length
+        if number(0x0103) in (6, 7) and 0x0111 in entries and entries[0x0111][2] == 1:
+            found.add((number(0x0111), number(0x0117)))  # a JPEG in a single strip
+        if 0x014A in entries:  # SubIFDs
+            v = t.value(entries[0x014A]) or b""
+            todo += struct.unpack(f"{t.e}{len(v) // 4}I", v[:len(v) // 4 * 4])
+        n = src.get(off, 2)
+        following = src.get(off + 2 + struct.unpack(t.e + "H", n)[0] * 12, 4) if n else None
+        if following:
+            todo.append(struct.unpack(t.e + "I", following)[0])
+    found = [(a, n) for a, n in found if a and n and 2048 <= n <= MAX_PREVIEW and a + n <= size]
+    return sorted(found, key=lambda r: -r[1]), orientation if 1 <= orientation <= 8 else 1
+
+
 def read(head, tail, size, ext):
     """A photo_meta-style record of a file from its head and tail (all of it if it's small)."""
-    src, rec = Src(head, tail, size), {}
+    return read_more(head, tail, size, ext)[0]
+
+
+def read_more(head, tail, size, ext):
+    """read(), and how far it got: (record, whether the tail could add something, whether there is
+    nothing more to find in this file)."""
+    src = Src(head, tail, size)
+    rec = _read(src, head, tail, size, ext)
+    return rec, src.work.missed and not tail, src.work.ended
+
+
+def _read(src, head, tail, size, ext):
+    rec = {}
     m = head[:16]
     if len(m) < 4:
         rec["ExifTool:Error"] = "File is empty"
@@ -684,7 +767,7 @@ def read(head, tail, size, ext):
         rec["File:FileType"] = "RAF"
         off = int.from_bytes(src.get(84, 4) or b"", "big")
         if off:
-            jpeg(Src(head[off:], tail, size - off), rec)
+            jpeg(Src(head[off:], tail, size - off, src.work), rec)
             rec["File:FileType"] = "RAF"
     elif m[4:8] == b"ftyp" or m[4:8] in (b"moov", b"mdat", b"wide", b"free", b"skip", b"pnot"):
         if m[4:8] != b"ftyp":

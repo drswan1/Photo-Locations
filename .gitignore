@@ -11,3 +11,5 @@ __pycache__/
 *.pyc
 # secrets never belong here
 .env
+# local notes
+threat-model.md

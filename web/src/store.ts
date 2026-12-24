@@ -1,8 +1,10 @@
-import { computed, inject, markRaw, provide, reactive, ref, watch, type InjectionKey, type UnwrapNestedRefs } from 'vue'
+import { computed, inject, markRaw, provide, reactive, ref, shallowRef, toRaw, watch, type InjectionKey, type UnwrapNestedRefs } from 'vue'
 import { useClientService, useSpacesStore, useUserStore } from '@opencloud-eu/web-pkg'
 import type { Resource, SpaceResource } from '@opencloud-eu/web-client'
 import { ApiError, useApi } from './api'
-import { buildGroups, localStamp, NO_DATE_KEY, suggestionsFor, wallClock } from './grouping'
+import { batches, buildGroups, compareText, localStamp, NO_DATE_KEY, suggestionsFor, wallClock } from './grouping'
+import { pool, walkFolders, type Listing } from './listing'
+import { throttle } from './throttle'
 import type {
   ApiConfig,
   FileMetadata,
@@ -25,6 +27,10 @@ const DEFAULT_OPTIONS: ScanOptions = {
   mapProvider: 'google'
 }
 const METADATA_BATCH = 100
+// folders listed at the same time
+const LIST_CONCURRENCY = 16
+// the groups are built again at most this often (ms) while photos are read or written
+const REGROUP_EVERY = 800
 // files written at the same time, unless the backend says otherwise (WRITE_CONCURRENCY)
 const WRITE_CONCURRENCY = 3
 const MAX_WRITE_CONCURRENCY = 12
@@ -35,29 +41,6 @@ const FINAL_UNDO_ERRORS = new Set(['changed', 'no-version', 'not-found', 'forbid
 
 const extOf = (name: string) => (name.includes('.') ? name.split('.').pop()!.toLowerCase() : '')
 const normEtag = (etag?: string) => (etag || '').replace(/^W\//, '').replace(/"/g, '')
-
-/** Runs fn for every job; jobs may be appended to `queue` while it runs. */
-const pool = <T>(queue: T[], concurrency: number, fn: (job: T) => Promise<void>) =>
-  new Promise<void>((resolve) => {
-    let active = 0
-    const next = () => {
-      if (!queue.length && !active) {
-        resolve()
-        return
-      }
-      while (active < concurrency && queue.length) {
-        const job = queue.shift()!
-        active++
-        fn(job)
-          .catch(() => {})
-          .finally(() => {
-            active--
-            next()
-          })
-      }
-    }
-    next()
-  })
 
 const createStore = () => {
   const clientService = useClientService()
@@ -125,7 +108,10 @@ const createStore = () => {
   const spaceLabel = (s: SpaceResource) => (s.driveType === 'personal' ? 'Personal' : s.name)
 
   // --- scanned photos -------------------------------------------------------------------------
-  const items = ref<PhotoItem[]>([])
+  const items = shallowRef<PhotoItem[]>([])
+  // The groups and counts follow `revision`, not every field of every photo
+  const revision = ref(0)
+  const regroup = throttle(() => revision.value++, REGROUP_EVERY)
   const scan = reactive({
     running: false,
     phase: '' as '' | 'listing' | 'reading' | 'done' | 'cancelled',
@@ -136,6 +122,8 @@ const createStore = () => {
     errors: [] as string[]
   })
   let scanRun = 0
+  /** folder listings of earlier scans since the page was opened (see walkFolders) */
+  const known = new Map<string, Listing<Resource>>()
   // capture time from the file's metadata, kept so the file-time option can be toggled later
   const exifTaken = new WeakMap<PhotoItem, string | null>()
 
@@ -153,7 +141,10 @@ const createStore = () => {
   }
   watch(
     () => options.fileTimeFallback,
-    () => items.value.forEach(applyTakenOption)
+    () => {
+      items.value.forEach(applyTakenOption)
+      regroup.now()
+    }
   )
 
   const applyMetadata = (item: PhotoItem, m: FileMetadata | undefined) => {
@@ -232,63 +223,47 @@ const createStore = () => {
     ])
     const seen = new Set<string>()
     const found: PhotoItem[] = []
-    const queue: { space: SpaceResource; path: string }[] = []
+    const roots: { space: SpaceResource; path: string }[] = []
     for (const f of folders.value) {
       const space = byId.get(f.spaceId)
       if (space) {
-        queue.push({ space, path: f.path })
+        roots.push({ space, path: f.path })
       } else {
         scan.errors.push(`${f.spaceName}${f.path}: space not found`)
       }
     }
 
-    await pool(queue, 4, async ({ space, path }) => {
-      if (!alive()) {
-        return
-      }
-      try {
-        const { children } = await clientService.webdav.listFiles(space, { path }, { depth: 1 })
-        scan.folders++
-        for (const r of children || []) {
-          if (r.isFolder) {
-            const name = (r.name || '').toLowerCase()
-            if (options.includeSubfolders && !name.startsWith('.') && !skip.has(name)) {
-              queue.push({ space, path: r.path })
-            }
-            continue
-          }
-          const ext = extOf(r.name || '')
-          const id = r.fileId || r.id
-          if (!exts.has(ext) || seen.has(id)) {
-            continue
-          }
+    await walkFolders<SpaceResource, Resource>({
+      roots,
+      known,
+      concurrency: LIST_CONCURRENCY,
+      list: (space, path) => clientService.webdav.listFiles(space, { path }, { depth: 1 }),
+      enter: (folder) => {
+        const name = (folder.name || '').toLowerCase()
+        return options.includeSubfolders && !name.startsWith('.') && !skip.has(name)
+      },
+      alive,
+      onFile: (r, space) => {
+        const ext = extOf(r.name || '')
+        const id = r.fileId || r.id
+        if (exts.has(ext) && !seen.has(id)) {
           seen.add(id)
           found.push(makeItem(r, space, ext))
           scan.files++
         }
-      } catch (e) {
-        scan.errors.push(`${spaceLabel(space)}${path}: ${(e as Error).message}`)
-      }
+      },
+      onFolder: () => scan.folders++,
+      onError: (space, path, e) => scan.errors.push(`${spaceLabel(space)}${path}: ${e.message}`)
     })
     if (!alive()) {
       return
     }
 
-    found.sort((a, b) => a.path.localeCompare(b.path))
+    found.sort((a, b) => compareText(toRaw(a).path, toRaw(b).path))
     items.value = found
     scan.phase = 'reading'
     scan.total = found.length
-    const batches: { spaceId: string; list: PhotoItem[] }[] = []
-    const bySpace = new Map<string, PhotoItem[]>()
-    for (const item of found) {
-      bySpace.set(item.spaceId, [...(bySpace.get(item.spaceId) || []), item])
-    }
-    for (const [spaceId, list] of bySpace) {
-      for (let i = 0; i < list.length; i += METADATA_BATCH) {
-        batches.push({ spaceId, list: list.slice(i, i + METADATA_BATCH) })
-      }
-    }
-    await pool(batches, 2, async ({ spaceId, list }) => {
+    await pool(batches(found, METADATA_BATCH), 2, async ({ spaceId, list }) => {
       if (!alive()) {
         return
       }
@@ -314,8 +289,10 @@ const createStore = () => {
         }
       }
       scan.read += list.length
+      regroup()
     })
     if (alive()) {
+      regroup.now()
       scan.running = false
       scan.phase = 'done'
       if (!activeKey.value && visibleGroups.value.length) {
@@ -329,7 +306,16 @@ const createStore = () => {
   }
 
   // --- groups, active group and selection ---------------------------------------------------------
-  const groups = computed(() => buildGroups(items.value, options.newestFirst))
+  const groups = computed(() => {
+    void revision.value
+    return buildGroups(items.value, options.newestFirst)
+  })
+  /** how many of the scanned photos have a location and a capture date */
+  const counts = computed(() => {
+    void revision.value
+    const all = items.value.map((i) => toRaw(i))
+    return { located: all.filter((i) => i.location).length, dated: all.filter((i) => i.taken).length }
+  })
   const visibleGroups = computed(() =>
     options.onlyMissing ? groups.value.filter((g) => g.located < g.items.length) : groups.value
   )
@@ -461,7 +447,9 @@ const createStore = () => {
         writing.failed++
       }
       writing.done++
+      regroup()
     })
+    regroup.now()
     if (change.steps.length) {
       undoStack.value.push(change)
       if (undoStack.value.length > MAX_UNDO) {
@@ -550,7 +538,9 @@ const createStore = () => {
         }
       }
       writing.done++
+      regroup()
     })
+    regroup.now()
     if (left.length) {
       undoStack.value.push({ place: change.place, steps: left })
     }
@@ -575,6 +565,7 @@ const createStore = () => {
     ensureSpaces,
     // scan
     items,
+    counts,
     scan,
     startScan,
     cancelScan,
