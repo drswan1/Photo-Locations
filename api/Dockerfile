@@ -6,7 +6,7 @@ RUN apk upgrade --no-cache \
  && apk add --no-cache python3 py3-pillow exiftool tzdata \
  && adduser -D -H -u 10001 -s /sbin/nologin photoloc \
  && mkdir -p /data && chown photoloc:photoloc /data
-COPY photo_meta.py server.py /app/
+COPY fast_meta.py photo_meta.py server.py /app/
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 DATA_DIR=/data TMP_DIR=/tmp/photo-locations
 USER photoloc
 VOLUME /data

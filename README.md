@@ -24,18 +24,23 @@ Photo Locations has two parts:
 - **`web/`**: an OpenCloud web extension (Vue 3, `@opencloud-eu/extension-sdk`). It adds
   **Photo Locations** to the app switcher and **Photo locations** to the context menu of folders
   in Files.
-- **`api/`**: a small backend container (Python standard library, ExifTool, Pillow). OpenCloud's
-  proxy forwards `/photo-locations-api/` to it after checking the sign-in.
+- **`api/`**: a small backend container (Python standard library, its own metadata reader,
+  ExifTool, Pillow). OpenCloud's proxy forwards `/photo-locations-api/` to it after checking the
+  sign-in.
 
 ```
 browser ──► OpenCloud proxy ─────────────► photo-locations-api ──► OpenCloud WebDAV
-            /photo-locations-api/            reads and writes        with the user's
-            checks the sign-in,              metadata (ExifTool)     own token
-            passes the token on
+            /photo-locations-api/            reads metadata,         with the user's
+            checks the sign-in,              writes it with          own token
+            passes the token on              ExifTool
 ```
 
 To read capture times and locations, the backend fetches only the first and last 128 KiB of a
-file and caches the result per user, so rescans are fast. To write a location, it downloads the
+file and caches the result per user, so rescans are fast. JPEG, PNG, WebP, HEIC, ARW, DNG, CR2,
+MP4 and MOV files are read by its own reader (`api/fast_meta.py`) in 0.1-0.7 ms instead of
+ExifTool's 3-35 ms; it gave ExifTool's answers for all 47,084 photos and videos of a real library.
+ExifTool reads all other types and every file in which the own reader finds neither a capture
+time nor a location. To write a location, it downloads the
 file, changes it with ExifTool, verifies the result and uploads it again, but only if nobody
 changed the file in the meantime. OpenCloud keeps the replaced content as a version of the file;
 **Undo** asks OpenCloud to restore that version. The backend has no access to OpenCloud's storage
@@ -312,8 +317,9 @@ in your compose file, for example `dockhand.update: "false"` or `wud.watch: "fal
   the first one only; after that, reloading the page is enough. `pnpm check:types` runs the
   TypeScript check. See OpenCloud's
   [extension system documentation](https://docs.opencloud.eu/docs/next/dev/web/extension-system/).
-- **Backend:** `api/server.py` (HTTP API, WebDAV client, caches) and `api/photo_meta.py` (ExifTool
-  reading and writing). Apply changes with `docker compose up -d --build photo-locations-api`.
+- **Backend:** `api/server.py` (HTTP API, WebDAV client, caches), `api/photo_meta.py` (ExifTool
+  reading and writing) and `api/fast_meta.py` (reading capture times and locations of common
+  formats without ExifTool). Apply changes with `docker compose up -d --build photo-locations-api`.
 
 The API sits behind OpenCloud's sign-in: `GET /photo-locations-api/v1/config`,
 `POST /photo-locations-api/v1/metadata`, `POST /photo-locations-api/v1/location`,
@@ -336,6 +342,9 @@ The API sits behind OpenCloud's sign-in: `GET /photo-locations-api/v1/config`,
 - **Undo** restores a version only while the file still has the etag the write gave it, and only
   the version with the etag the file had before the write. It uses OpenCloud's own version
   restore with the user's token, like the **Versions** panel in Files.
+- **Own metadata reader:** it parses only the 256 KiB fetched of each file, in Python, with limits
+  on the entries, boxes and items it reads, so a damaged or crafted file can't keep it busy. A
+  file it fails on goes to ExifTool.
 - **ExifTool:** only fixed arguments are used: the GPS tags with numbers, and file names chosen
   by the backend. ExifTool features that can run code from file metadata (copying tags,
   `-struct`) are not used. Files are processed in temporary copies; nothing is uploaded unless
@@ -442,6 +451,7 @@ photo-locations/
 │                        map/ (google.ts, osm.ts with Leaflet, nominatim.ts)
 ├── api/                 backend: Python (standard library), ExifTool and Pillow on Alpine
 │   ├── server.py        HTTP API, WebDAV client, caches
+│   ├── fast_meta.py     reading capture times and locations of common formats
 │   └── photo_meta.py    reading and writing metadata with ExifTool
 ├── examples/            compose files, proxy route, Content-Security-Policy sources
 ├── build.sh             builds web/dist in Docker

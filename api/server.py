@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Photo Locations API, the backend of the OpenCloud "Photo Locations" web app.
 
-Reads capture times and GPS locations of photos/videos and writes new locations into them with
-ExifTool. It runs behind the OpenCloud proxy (route /photo-locations-api/ in OpenCloud's proxy.yaml):
+Reads capture times and GPS locations of photos/videos (its own reader for common formats,
+ExifTool for the rest) and writes new locations into them with ExifTool. It runs behind the OpenCloud proxy (route /photo-locations-api/ in OpenCloud's proxy.yaml):
 the proxy checks the sign-in and forwards the user's bearer token. The backend asks OpenCloud
 whose token it is (Graph /me, once per token) and trusts no header for that. Every file access
 goes through OpenCloud's WebDAV API with that token, so OpenCloud enforces the user's
@@ -50,6 +50,7 @@ from io import BytesIO
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import fast_meta  # noqa: E402
 import photo_meta as pm  # noqa: E402
 from PIL import Image  # noqa: E402
 
@@ -186,12 +187,18 @@ def cache_get(user, file_id, etag):
 
 
 def cache_put(user, file_id, etag, value):
-    if not file_id or not etag:
-        return
-    with _db_lock:
-        _db.execute("INSERT OR REPLACE INTO meta (k, v, t) VALUES (?, ?, ?)",
-                    (_cache_key(user, file_id, etag), json.dumps(value), int(time.time())))
-        _db.commit()
+    cache_put_many(user, [(file_id, etag, value)])
+
+
+def cache_put_many(user, items):
+    """Stores (file_id, etag, value) results in one transaction (one write to disk for all)."""
+    now = int(time.time())
+    rows = [(_cache_key(user, file_id, etag), json.dumps(value), now) for file_id, etag, value in items
+            if file_id and etag]
+    if rows:
+        with _db_lock:
+            _db.executemany("INSERT OR REPLACE INTO meta (k, v, t) VALUES (?, ?, ?)", rows)
+            _db.commit()
 
 
 # --- per-user settings: the hints a user hid for good ("Don't show again") -------------------
@@ -453,19 +460,16 @@ def ep_config(user, token, body):
     }
 
 
-def _fetch_for_metadata(token, space_id, f, tmpdir, idx):
-    """Copy the head and tail of a file into a sparse local file of the same size. ExifTool
-    finds the metadata of all supported formats there (moov atoms at the end of videos too)."""
+def _fetch_head_tail(token, space_id, f):
+    """The head and tail of a file (all of it if it is small): (head, tail, size, etag). The
+    metadata of all supported formats is there (the moov atom at the end of videos too)."""
     path = dav_path(space_id, f["path"])
     size = f["size"]
-    local = os.path.join(tmpdir, f"{idx}.{pm.ext_of(f['path'])}")
     if size <= HEAD_BYTES + TAIL_BYTES:
         st, h, data = oc_request("GET", path, token, limit=HEAD_BYTES + TAIL_BYTES + 1)
         if st != 200:
             raise upstream_error(st, "read the file")
-        with open(local, "wb") as out:
-            out.write(data)
-        return local, norm_etag(h.get("etag"))
+        return data, b"", len(data), norm_etag(h.get("etag"))
     st, h, head = oc_request("GET", path, token, headers={"Range": f"bytes=0-{HEAD_BYTES - 1}"}, limit=HEAD_BYTES)
     if st not in (200, 206):
         raise upstream_error(st, "read the file")
@@ -477,13 +481,47 @@ def _fetch_for_metadata(token, space_id, f, tmpdir, idx):
         st2, _, tail = oc_request("GET", path, token, headers={"Range": f"bytes={start}-{total - 1}"}, limit=TAIL_BYTES)
         if st2 != 206:
             tail = b""
+    return head, tail, total, norm_etag(h.get("etag"))
+
+
+def _sparse_copy(local, head, tail, total):
+    """A local file of the original size with the head and tail in place (the rest is a hole),
+    for ExifTool."""
     with open(local, "wb") as out:
         out.truncate(total)
         out.write(head)
         if tail:
             out.seek(total - len(tail))
             out.write(tail)
-    return local, norm_etag(h.get("etag"))
+    return local
+
+
+def read_metadata(items):
+    """Summaries of files from their head and tail; items are (ext, head, tail, size). The own
+    reader (fast_meta) answers for the types it was checked on. ExifTool reads all other types,
+    files in which the own reader finds neither a capture time nor a location, and files it fails
+    on. Returns the summaries in the order of `items` and how many files ExifTool read."""
+    out, rest = [None] * len(items), []
+    for i, (ext, head, tail, size) in enumerate(items):
+        if ext in fast_meta.FAST_EXTS:
+            try:
+                summary = pm.summarize(fast_meta.read(head, tail, size, ext))
+                if summary["taken"] or summary["location"]:
+                    out[i] = summary
+                    continue
+            except Exception as e:  # noqa: BLE001 - ExifTool reads what the own reader trips over
+                log(f"own metadata reader failed on a .{ext} file ({type(e).__name__}), ExifTool reads it")
+        rest.append(i)
+    if rest:
+        tmpdir = tempfile.mkdtemp(dir=TMP_ROOT)
+        try:
+            locals_ = {i: _sparse_copy(os.path.join(tmpdir, f"{i}.{items[i][0]}"), *items[i][1:]) for i in rest}
+            records = pm.read(list(locals_.values()))
+            for i, local in locals_.items():
+                out[i] = pm.summarize(records.get(local, {}))
+        finally:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+    return out, len(rest)
 
 
 def _file_args(f):
@@ -521,32 +559,28 @@ def ep_metadata(user, token, body):
     if not todo:
         return {"results": results}
     with META_SLOTS:
-        tmpdir = tempfile.mkdtemp(dir=TMP_ROOT)
-        try:
-            def fetch(item):
-                idx, f = item
-                try:
-                    return _fetch_for_metadata(token, space_id, f, tmpdir, idx), None
-                except ApiError as e:
-                    return None, e
+        def fetch(f):
+            try:
+                return _fetch_head_tail(token, space_id, f), None
+            except ApiError as e:
+                return None, e
 
-            fetched = list(FETCH_POOL.map(fetch, enumerate(todo)))
-            for _, err in fetched:
-                if err is not None and err.status == 401:
-                    raise err
-            records = pm.read([res[0] for res, err in fetched if res])
-            for f, (res, err) in zip(todo, fetched):
-                if err is not None:
-                    results[f["fileId"]] = {"error": err.message, "code": err.code}
-                    continue
-                local, etag = res
-                summary = pm.summarize(records.get(local, {}))
-                etag = etag or f["etag"]
-                cache_put(user, f["fileId"], etag, summary)
-                results[f["fileId"]] = dict(summary, etag=etag)
-        finally:
-            shutil.rmtree(tmpdir, ignore_errors=True)
-    log(f"user={user[:8]} metadata space={space_id[-12:]} files={len(files)} read={len(todo)}")
+        fetched = list(FETCH_POOL.map(fetch, todo))
+        for _, err in fetched:
+            if err is not None and err.status == 401:
+                raise err
+        for f, (res, err) in zip(todo, fetched):
+            if err is not None:
+                results[f["fileId"]] = {"error": err.message, "code": err.code}
+        ok = [(f, res) for f, (res, err) in zip(todo, fetched) if res]
+        summaries, by_exiftool = read_metadata([(pm.ext_of(f["path"]), *res[:3]) for f, res in ok])
+        rows = []
+        for (f, res), summary in zip(ok, summaries):
+            etag = res[3] or f["etag"]
+            results[f["fileId"]] = dict(summary, etag=etag)
+            rows.append((f["fileId"], etag, summary))
+        cache_put_many(user, rows)
+    log(f"user={user[:8]} metadata space={space_id[-12:]} files={len(files)} read={len(todo)} exiftool={by_exiftool}")
     return {"results": results}
 
 
@@ -685,16 +719,13 @@ def ep_restore(user, token, body):
             raise upstream_error(st, "restore the previous version")
         # The file is restored: what follows only informs the app and must not report a failure.
         new_etag, size, meta = "", 0, None
-        tmpdir = tempfile.mkdtemp(dir=TMP_ROOT)
         try:
             new_etag, size = propfind_stat(path, token)
-            local, _ = _fetch_for_metadata(token, space_id, dict(f, size=size), tmpdir, 0)
-            meta = pm.summarize(pm.read([local]).get(local, {}))
+            head, tail, total, _ = _fetch_head_tail(token, space_id, dict(f, size=size))
+            meta = read_metadata([(ext, head, tail, total)])[0][0]
             cache_put(user, f["fileId"], new_etag, meta)
         except Exception as e:  # noqa: BLE001
             log(f"user={user[:8]} restored file={f['fileId'][-12:]}, reading it again failed: {e!r}")
-        finally:
-            shutil.rmtree(tmpdir, ignore_errors=True)
         log(f"user={user[:8]} restored file={f['fileId'][-12:]} ext={ext} size={size} "
             f"in {time.perf_counter() - t0:.2f}s")
         return {"status": "restored", "etag": new_etag, "size": size, "metadata": meta}
